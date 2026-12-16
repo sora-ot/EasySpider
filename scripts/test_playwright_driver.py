@@ -250,3 +250,7 @@ class PlaywrightDriverTests(unittest.TestCase):
         self.addCleanup(reopened.quit)
         reopened.get(self.url)
         self.assertEqual(reopened.execute_script("return localStorage.getItem('fixture')"), "persisted")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -617,6 +617,10 @@ If the expression returns a value greater than 0 or evaluates to True, the loop 
                         <input spellcheck="false" onkeydown="inputDelete(event)" required class="form-control" type="number" v-model.number='nowNode["parameters"]["skipCount"]'></input>
                     </div>
 
+                    <div v-if="parseInt(loopType) === 3">
+                        <label><input type="checkbox" v-model='nowNode["parameters"]["stayOnPage"]'>
+                            Stay on the current page for the next text entry</label>
+                    </div>
                     <label>Waiting time in seconds after a history record rollback: </label>
                     <input spellcheck=false onkeydown="inputDelete(event)" required type="number" class="form-control" v-model.number='list.nl[index.nowNodeIndex]["parameters"]["historyWait"]'></input>
 

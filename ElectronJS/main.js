@@ -1217,7 +1217,6 @@ async function beginInvoke(msg, ws) {
         // 获得当前页面Cookies
         try {
             let cookies = await driver.manage().getCookies();
-            console.log("Cookies: ", cookies);
             let cookiesText = cookies
                 .map((cookie) => `${cookie.name}=${cookie.value}`)
                 .join("\n");
@@ -1416,9 +1415,24 @@ const copy = async (source, destination) => fs.promises.cp(source, destination, 
 // 8084 端口只服务本机页面与浏览器扩展，绑定到回环地址，避免同网段设备直连。
 // 见 issue #986：未限制监听地址时，任意局域网设备都能连上并窃取浏览器 Cookie。
 let wss = new WebSocket.Server({host: "127.0.0.1", port: websocket_port});
-wss.on("connection", function (ws) {
+// Content scripts run on arbitrary sites. Only the configured designer
+// origin may register the flowchart receiver or request browser cookies.
+const designerOrigin = new URL(server_address).origin;
+wss.on("connection", function (ws, request) {
+    const isDesigner = request.headers.origin === designerOrigin;
     ws.on("message", async function (message, isBinary) {
-        let msg = JSON.parse(message.toString());
+        let msg;
+        try {
+            msg = JSON.parse(message.toString());
+        } catch {
+            return ws.close(1007, "Invalid JSON");
+        }
+        if (!msg || typeof msg !== "object" || (msg.type == 0 && !msg.message)) {
+            return ws.close(1008, "Invalid message");
+        }
+        if (!isDesigner && (msg.type == 7 || (msg.type == 0 && msg.message.id == 2))) {
+            return ws.close(1008, "Designer origin required");
+        }
         // console.log("\n\nGET A MESSAGE: ", msg);
         // console.log(msg, msg.type, msg.message);
         if (msg.type == 0) {
@@ -1570,6 +1584,7 @@ async function runBrowser(lang = "en", user_data_folder = "", mobile = false) {
         executablePath: chromeBinaryPath, profile: dir, mobile, userAgent, locale,
         timezoneId: process.env.EASYSPIDER_TIMEZONE || "Asia/Shanghai",
         extensions: profileExtensions, initScript, headless: false,
+        allowLocalNetworkAccess: true,
     });
     await driver.manage().setTimeouts({implicit: 3000, pageLoad: 10000, script: 10000});
     if (config_context.user_data_folder == "") {

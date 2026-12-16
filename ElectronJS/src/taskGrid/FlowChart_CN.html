@@ -617,6 +617,10 @@ print(emotlib.emoji()) # 使用其中的函数。
                         <input spellcheck=false onkeydown="inputDelete(event)" required class="form-control" type="number" v-model.number='nowNode["parameters"]["skipCount"]'></input>
                     </div>
 
+                    <div v-if="parseInt(loopType) === 3">
+                        <label><input type="checkbox" v-model='nowNode["parameters"]["stayOnPage"]'>
+                            每轮结束后留在当前页面，直接输入下一条文本</label>
+                    </div>
                     <label><b>历史记录回退后</b>等待秒数：</label>
                     <input spellcheck=false onkeydown="inputDelete(event)" required type="number" class="form-control" v-model.number='list.nl[index.nowNodeIndex]["parameters"]["historyWait"]'></input>
 

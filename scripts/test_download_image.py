@@ -39,9 +39,13 @@ class DownloadImageTests(unittest.TestCase):
             {"name": "session", "value": "test-token"},
         ]
 
-    def download(self, url):
+    def download(self, url, content_type="", status_code=200):
         session = Mock()
-        session.get.return_value = SimpleNamespace(status_code=200, content=PNG)
+        session.get.return_value = SimpleNamespace(
+            status_code=status_code,
+            content=PNG,
+            headers={"Content-Type": content_type},
+        )
         with patch.object(utils.requests, "session", return_value=session):
             utils.download_image(self.browser, url, self.directory.name)
         session.get.assert_called_once()
@@ -125,7 +129,7 @@ class DownloadImageTests(unittest.TestCase):
 
     def test_repeated_downloads_remain_unique(self):
         session = Mock()
-        session.get.return_value = SimpleNamespace(status_code=200, content=PNG)
+        session.get.return_value = SimpleNamespace(status_code=200, content=PNG, headers={})
         with patch.object(utils.requests, "session", return_value=session):
             for _ in range(2):
                 utils.download_image(self.browser, "https://example.com/photo.jpg", self.directory.name)
@@ -133,6 +137,102 @@ class DownloadImageTests(unittest.TestCase):
         self.assertEqual(len(files), 2)
         for saved in files:
             self.assertEqual(saved.read_bytes(), PNG)
+
+    def test_missing_extension_comes_from_response_content_type(self):
+        saved = self.download("https://example.com/image?id=42", "image/png; charset=binary")
+        self.assertTrue(saved.name.startswith("image.png_"))
+        self.assertEqual(saved.suffix, ".png")
+
+    def test_non_image_or_unknown_content_type_does_not_add_extension(self):
+        for content_type in ("text/html; charset=utf-8", "application/octet-stream", "image/unknown"):
+            with self.subTest(content_type=content_type):
+                saved = self.download("https://example.com/image?id=42", content_type)
+                self.assertTrue(saved.name.startswith("image_"))
+                self.assertEqual(saved.suffix, "")
+                saved.unlink()
+
+    def test_response_extension_replaces_non_image_url_suffix(self):
+        saved = self.download("https://example.com/show.php?id=7", "image/webp")
+        self.assertTrue(saved.name.startswith("show.php.webp_"))
+        self.assertEqual(saved.suffix, ".webp")
+
+    def test_response_extension_preserves_existing_image_suffix(self):
+        saved = self.download("https://example.com/photo.jpeg", "image/png")
+        self.assertTrue(saved.name.startswith("photo.jpeg_"))
+        self.assertEqual(saved.suffix, ".jpeg")
+
+    def test_data_urls_use_their_mime_type_and_support_percent_encoding(self):
+        for url, expected_suffix, expected_bytes in (
+            ("data:image/jpeg;base64," + base64.b64encode(PNG).decode(), ".jpg", PNG),
+            ("data:image/svg+xml,%3Csvg%3Eok%3C/svg%3E", ".svg", b"<svg>ok</svg>"),
+        ):
+            with self.subTest(expected_suffix=expected_suffix):
+                utils.download_image(self.browser, url, self.directory.name)
+                saved = list(self.output.iterdir())[-1]
+                self.assertEqual(saved.suffix, expected_suffix)
+                self.assertEqual(saved.read_bytes(), expected_bytes)
+                saved.unlink()
+
+    def test_failed_response_screenshot_uses_png_extension(self):
+        class Element:
+            def screenshot(self, path):
+                Path(path).write_bytes(PNG)
+
+        session = Mock()
+        session.get.return_value = SimpleNamespace(
+            status_code=403, content=b"denied", headers={"Content-Type": "text/html"})
+        self.browser.browser.execute_async_script.return_value = None
+        with patch.object(utils.requests, "session", return_value=session):
+            utils.download_image(self.browser, "https://example.com/image?id=42",
+                                 self.directory.name, Element())
+        saved = list(self.output.iterdir())[0]
+        self.assertTrue(saved.name.startswith("image.png_"))
+        self.assertEqual(saved.suffix, ".png")
+        self.assertEqual(saved.read_bytes(), PNG)
+
+    def test_network_error_falls_back_to_png_even_for_jpeg_url(self):
+        session = Mock()
+        session.get.side_effect = utils.requests.Timeout("fixture")
+        self.browser.browser.execute_async_script.side_effect = RuntimeError("page closed")
+        element = Mock()
+        element.screenshot.side_effect = lambda path: Path(path).write_bytes(PNG)
+        with patch.object(utils.requests, "session", return_value=session):
+            utils.download_image(self.browser, "https://example.com/photo.jpg",
+                                 self.directory.name, element)
+        element.screenshot.assert_called_once()
+        saved, = self.output.iterdir()
+        self.assertEqual(saved.suffix, ".png")
+        self.assertEqual(saved.read_bytes(), PNG)
+        self.assertIn("timeout", session.get.call_args.kwargs)
+        session.close.assert_called_once()
+
+    def test_async_browser_retry_decodes_bytes_and_passes_url_as_argument(self):
+        session = Mock()
+        session.get.return_value.status_code = 403
+        url = "https://example.com/it's-a-photo"
+        self.browser.browser.execute_async_script.return_value = (
+            "data:image/png;base64," + base64.b64encode(PNG).decode())
+        with patch.object(utils.requests, "session", return_value=session):
+            utils.download_image(self.browser, url, self.directory.name)
+        script, argument = self.browser.browser.execute_async_script.call_args.args
+        self.assertNotIn(url, script)
+        self.assertEqual(url, argument)
+        saved, = self.output.iterdir()
+        self.assertEqual(saved.suffix, ".png")
+        self.assertEqual(saved.read_bytes(), PNG)
+        session.close.assert_called_once()
+
+    def test_cookie_scope_is_preserved(self):
+        self.browser.browser.get_cookies.return_value = [
+            {"name": "session", "value": "fixture", "domain": "example.com",
+             "path": "/user", "secure": True},
+        ]
+        session = Mock()
+        session.get.return_value = SimpleNamespace(status_code=200, content=PNG, headers={})
+        with patch.object(utils.requests, "session", return_value=session):
+            utils.download_image(self.browser, "https://cdn.example.org/photo.png", self.directory.name)
+        session.cookies.set.assert_called_once_with("session", "fixture",
+                                                     domain="example.com", path="/user", secure=True)
 
     def test_issue_897_over_http_preserves_query_and_browser_cookie(self):
         received = []

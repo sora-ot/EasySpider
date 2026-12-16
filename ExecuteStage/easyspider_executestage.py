@@ -124,6 +124,28 @@ DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
 os.chdir(DATA_DIRECTORY)
 
 
+def _wait_for_element_in_document(browser, xpath, timeout, iframe_index):
+    """Wait for an XPath in the main document or a selected direct iframe."""
+    browser.switch_to.default_content()
+    browser.iframe_env = False
+    try:
+        def locate(driver):
+            if iframe_index > 0:
+                # The frame itself may be inserted or replaced during the wait.
+                driver.switch_to.default_content()
+                frames = driver.find_elements(By.CSS_SELECTOR, "iframe", iframe=False)
+                if len(frames) < iframe_index:
+                    return False
+                driver.switch_to.frame(frames[iframe_index - 1])
+            # MyChrome.find_element would reset to the main document.
+            return driver.find_element_in_current_frame(By.XPATH, xpath)
+
+        WebDriverWait(browser, timeout).until(locate)
+    finally:
+        browser.switch_to.default_content()
+        browser.iframe_env = False
+
+
 class BrowserThread(Thread):
     def __init__(self, browser_t, id, service, version, event, saveName, config, option, shutdown_event, commandline_config=""):
         Thread.__init__(self)
@@ -232,11 +254,12 @@ class BrowserThread(Thread):
             self.browser.quit()
             sys.exit()
 
-        service_links = service.get("links")
-        if service_links:
-            self.links = list(filter(isnotnull, service_links.split("\n")))  # 要执行的link的列表
-        else:
-            self.links = list(filter(isnotnull, service["url"]))  # 要执行的link
+        # Older single-URL tasks may omit links. Iterating a bare string
+        # would run the task once for every character in the URL.
+        service_links = service.get("links") or service["url"]
+        if isinstance(service_links, str):
+            service_links = service_links.splitlines()
+        self.links = [link.strip() for link in service_links if link and link.strip()]
 
         self.OUTPUT = []  # 采集的数据
         if self.outputFormat in ["csv", "txt", "xlsx", "json"]:
@@ -304,12 +327,11 @@ class BrowserThread(Thread):
             if parameters.get("xpath"):
                 parameters["xpath"] = lowercase_tags_in_xpath(parameters["xpath"])
 
-            if parameters.get("waitElementIframeIndex"):
-                parameters["waitElementIframeIndex"] = int(parameters["waitElementIframeIndex"])
-            else:
-                parameters["waitElement"] = ""
-                parameters["waitElementTime"] = 10
-                parameters["waitElementIframeIndex"] = 0
+            # Index 0 denotes the main document and is a valid configured wait.
+            parameters["waitElement"] = parameters.get("waitElement", "")
+            parameters["waitElementTime"] = parameters.get("waitElementTime", 10)
+            parameters["waitElementIframeIndex"] = int(
+                parameters.get("waitElementIframeIndex") or 0)
 
             if option == GraphOption.Get.value:  # 打开网页操作
                 parameters["cookies"] = parameters.get("cookies", "")
@@ -375,8 +397,8 @@ class BrowserThread(Thread):
 
                     waitElement = self.procedure[node["sequence"][0]]["parameters"].get("waitElement", "")
 
-                    if parameters["iframe"] or not params:
-                        parameters["quickExtractable"] = False  # iframe或空字段列表不可以快速提取
+                    if parameters["iframe"] or not params or waitElement:
+                        parameters["quickExtractable"] = False  # iframe、空字段列表或等待元素时不可以快速提取
                     else:
                         parameters["quickExtractable"] = True  # 先假设可以快速提取
 
@@ -447,47 +469,46 @@ class BrowserThread(Thread):
             time.sleep(5)
             return 0
 
-        sheet_name_list = workbook.sheetnames
-        sheet = workbook[sheet_name_list[0]]
-        data = []
-
-        for row in sheet.iter_rows(values_only=True):
-            data.append(list(row))
-
-        result = list(zip(*data))
-        result_dict = {}
-        for row in result:
-            key = row[0]
-            values = [str(val) for val in row[1:] if val is not None]
-            result_dict.setdefault(key, []).extend([values])
-
-        data = {}
-        for key, arr in result_dict.items():
-            result = []
-            for cols in zip(*arr):
-                result.append("~".join(cols))
-            data[key] = result
-
+        # Repeated headers encode columns of the same loop. Keep cells on
+        # their original row, including empty fields between populated ones.
         try:
-            if "urlList_0" in data.keys():
-                self.links = data["urlList_0"]
-        except:
-            self.links = "about:blank"
+            rows = workbook.worksheets[0].iter_rows(values_only=True)
+            columns = {}
+            for index, key in enumerate(next(rows, ())):
+                if key is not None:
+                    columns.setdefault(key, []).append(index)
+            data = {}
+            for row in rows:
+                # Skip only wholly empty rows. A blank cell in one input column
+                # must still occupy that row so later values do not shift up.
+                if not any(cell is not None and cell != "" for cell in row):
+                    continue
+                for key, indexes in columns.items():
+                    cells = [row[index] for index in indexes]
+                    value = "~".join("" if cell is None else str(cell) for cell in cells)
+                    data.setdefault(key, []).append(value)
+        finally:
+            workbook.close()
+
+        url_values = [url for url in data.get("urlList_0", []) if url.strip()]
+        if url_values:
+            self.links = url_values
         task = self.service
         for key, value in data.items():
             for i in range(len(task["inputParameters"])):
                 if key == task["inputParameters"][i]["name"]:
                     nodeId = int(task["inputParameters"][i]["nodeId"])
                     node = task["graph"][nodeId]
-                    value = "\r\n".join(value)
                     if node["option"] == 1:
-                        node["parameters"]["links"] = value
+                        links = [link for link in value if link.strip()]
+                        if links:
+                            node["parameters"]["links"] = "\n".join(links)
                     elif node["option"] == 4:
-                        node["parameters"]["value"] = value
+                        node["parameters"]["value"] = "\n".join(value)
                     elif node["option"] == 8 and node["parameters"]["loopType"] == 0:
-                        node["parameters"]["exitCount"] = int(value)
+                        node["parameters"]["exitCount"] = int("\n".join(value))
                     elif node["option"] == 8:
-                        node["parameters"]["textList"] = value
+                        node["parameters"]["textList"] = "\n".join(value)
                     break
         self.print_and_log("已从Excel读取输入参数，覆盖了原有输入参数。")
         self.print_and_log(
@@ -995,27 +1016,21 @@ class BrowserThread(Thread):
         # # 等待元素出现才进行操作，10秒内未出现则报错
         # (EC.visibility_of_element_located(
         #     (By.XPATH, node["parameters"]["xpath"])))
+        waitElement = node["parameters"]["waitElement"]
         try:
-            if node["parameters"]["waitElement"] != "":
+            if waitElement:
                 waitElement = replace_field_values(
-                    node["parameters"]["waitElement"], self.outputParameters, self)
+                    waitElement, self.outputParameters, self)
                 waitElementTime = float(node["parameters"]["waitElementTime"])
                 waitElementIframeIndex = node["parameters"]["waitElementIframeIndex"]
                 self.print_and_log("等待元素出现:", waitElement)
                 self.print_and_log(
                     "Waiting for element to appear:", waitElement)
-                if waitElementIframeIndex > 0:
-                    iframes = self.browser.find_elements(
-                        By.CSS_SELECTOR, "iframe", iframe=False)
-                    iframe = iframes[waitElementIframeIndex - 1]
-                    self.browser.switch_to.frame(iframe)
-                WebDriverWait(self.browser, waitElementTime).until(
-                    EC.presence_of_element_located((By.XPATH, waitElement))
-                )
-                if waitElementIframeIndex > 0:
-                    self.browser.switch_to.default_content()
+                _wait_for_element_in_document(
+                    self.browser, waitElement, waitElementTime,
+                    waitElementIframeIndex)
         except Exception as e:
-            if waitElement != "":
+            if waitElement:
                 self.print_and_log("等待元素出现超时：", waitElement, "，将继续执行。")
                 self.print_and_log("Timeout waiting for element to appear:",
                                    waitElement, ", will continue to execute.")
@@ -1508,7 +1523,9 @@ class BrowserThread(Thread):
                     code = get_output_code(output)
                     if code <= 0:
                         break
-                index, _ = self.handleHistory(node, "", thisHandle, thisHistoryURL, thisHistoryLength, index)
+                # Keep the original rollback behavior for existing tasks.
+                if not node["parameters"].get("stayOnPage", False):
+                    index, _ = self.handleHistory(node, "", thisHandle, thisHistoryURL, thisHistoryLength, index)
         elif int(node["parameters"]["loopType"]) == 4:  # 固定网址列表
             # tempList = node["parameters"]["textList"].split("\r\n")
             urlList = list(

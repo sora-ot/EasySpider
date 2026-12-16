@@ -19,6 +19,10 @@ const keyNames = {'\uE011':'Home','\uE010':'End','\uE008':'Shift','\uE009':'Cont
     '\uE00E':'PageUp','\uE004':'Tab','\uE00C':'Escape','\uE012':'ArrowLeft','\uE014':'ArrowRight'};
 const modifiers = new Set(['Shift', 'Control', 'Meta', 'Alt']);
 function failure(name, message) { const e = new Error(message); e.name = name; return e; }
+// Ordinary WebDriver lookup stays inside the current DOM tree.
+function selectorInDocument(selector) {
+    return selector.startsWith('xpath=') ? selector : 'css:light=' + selector;
+}
 function unwrap(value) {
     if (value instanceof Element) return value.handle;
     if (Array.isArray(value)) return value.map(unwrap);
@@ -43,7 +47,7 @@ class Element {
     async isEnabled() { return this.handle.isEnabled(); }
     async isSelected() { return this.handle.evaluate(el=>Boolean(el.selected||el.checked)); }
     async click() { return this.driver.action(this.handle.click({timeout:this.driver.timeouts.pageLoad})); }
-    async findElements(selector) { return (await this.handle.$$(selector)).map(h=>new Element(this.driver,h)); }
+    async findElements(selector) { return (await this.handle.$$(selectorInDocument(selector))).map(h=>new Element(this.driver,h)); }
     async sendKeys(...values) {
         if(await this.handle.evaluate(el=>el.tagName==='INPUT'&&el.type==='file'))
             return this.handle.setInputFiles(values.join('').split('\n'));
@@ -63,9 +67,21 @@ class Element {
 }
 class Select {
     constructor(element) { this.element=element; }
-    selectByIndex(index) { return this.element.driver.action(this.element.handle.selectOption({index})); }
-    selectByValue(value) { return this.element.driver.action(this.element.handle.selectOption({value})); }
-    selectByVisibleText(label) { return this.element.driver.action(this.element.handle.selectOption({label})); }
+    selectByIndex(index) { return this.select({index: Number(index)}); }
+    selectByValue(value) { return this.select({value}); }
+    selectByVisibleText(label) { return this.select({label}); }
+    async select(option) {
+        const {driver, handle} = this.element;
+        const indices = await handle.evaluate((el, option) => {
+            if (!el.multiple) return null;
+            const [key, value] = Object.entries(option)[0];
+            const options = Array.from(el.options);
+            if (!options.some(o => o[key] === value)) return [];
+            return options.filter(o => o.selected || o[key] === value).map(o => o.index);
+        }, option);
+        if (indices && !indices.length) throw failure('NoSuchElementError', 'Option not found');
+        return driver.action(handle.selectOption(indices ? indices.map(index => ({index})) : option));
+    }
     async getFirstSelectedOption() {
         for(const option of await this.element.findElements('option')) if(await option.isSelected()) return option;
         throw failure('NoSuchElementError','No selected option');
@@ -87,10 +103,23 @@ class Browser {
         page.on('dialog',dialog=>{this.dialog=dialog; for(const resolve of this.waitingDialogs) resolve();});
         page.on('download', download=>{
             const directory=path.join(this.profile,'Downloads'); fs.mkdirSync(directory,{recursive:true});
-            const output=path.join(directory,path.basename(download.suggestedFilename()));
-            const promise=download.saveAs(output).catch(e=>this.downloadErrors.push(String(e)));
+            const promise=this.saveDownload(download, directory).catch(e=>this.downloadErrors.push(String(e)));
             this.pending.add(promise); promise.finally(()=>this.pending.delete(promise));
         });
+    }
+    async saveDownload(download, directory) {
+        const {name, ext} = path.parse(path.basename(download.suggestedFilename()));
+        const staging = path.join(directory, crypto.randomUUID() + '.crdownload');
+        try {
+            await download.saveAs(staging);
+            let output = path.join(directory, name + ext);
+            for (let i = 2; fs.existsSync(output); i++) {
+                output = path.join(directory, name + '_' + i + ext);
+            }
+            fs.renameSync(staging, output);
+        } finally {
+            fs.rmSync(staging, {force: true});
+        }
     }
     async action(promise) {
         let resolve;
@@ -106,7 +135,7 @@ class Browser {
         await this.action(this.page.goto(url,{waitUntil:'domcontentloaded',timeout:this.timeouts.pageLoad}));
         this.frame=this.page.mainFrame();
     }
-    async findElements(selector) { return (await this.frame.$$(selector)).map(h=>new Element(this,h)); }
+    async findElements(selector) { return (await this.frame.$$(selectorInDocument(selector))).map(h=>new Element(this,h)); }
     async findElement(selector) {
         const end=Date.now()+this.timeouts.implicit;
         do { const found=await this.findElements(selector); if(found.length) return found[0]; await delay(10); } while(Date.now()<end);
@@ -114,7 +143,7 @@ class Browser {
     }
     async findInFrames(selector) {
         for(const frame of this.page.frames().filter(f=>f!==this.page.mainFrame())) {
-            const handle=await frame.$(selector);
+            const handle=await frame.$(selectorInDocument(selector));
             if(handle) { this.frame=frame; return new Element(this,handle); }
         }
         throw failure('NoSuchElementError','Element not found in frames: '+selector);
@@ -205,13 +234,18 @@ class Browser {
         }
     }
 }
-async function launchBrowser({executablePath, profile, mobile=false, extensions=[], initScript='', headless=false, userAgent='', locale='zh-CN', timezoneId='Asia/Shanghai'}) {
+async function launchBrowser({executablePath, profile, mobile=false, extensions=[], initScript='', headless=false, userAgent='', locale='zh-CN', timezoneId='Asia/Shanghai', allowLocalNetworkAccess=false}) {
     const temporary=!profile;
     profile=profile?path.resolve(profile):fs.mkdtempSync(path.join(os.tmpdir(),'easyspider-designer-'));
     let context;
     try {
         context=await chromium.launchPersistentContext(profile,{
-            executablePath, headless, noViewport:!mobile, ...(mobile?devices['iPhone XR']:{}),
+            executablePath, headless,
+            // A fixed Playwright viewport leaves an unused strip inside the
+            // desktop Chrome window after main.js enlarges that window for the
+            // recorder. `viewport: null` makes Chromium's page follow its real
+            // outer window dimensions. Mobile keeps explicit device emulation.
+            ...(mobile ? devices['iPhone XR'] : {viewport: null}),
             ...(userAgent?{userAgent}:{}),
             locale, timezoneId,
             ignoreDefaultArgs:['--enable-automation', '--disable-extensions',
@@ -219,6 +253,10 @@ async function launchBrowser({executablePath, profile, mobile=false, extensions=
             args:['--disable-blink-features=AutomationControlled',`--lang=${locale}`,'--enable-unsafe-extension-debugging',
                 '--remote-debugging-port=0','--remote-debugging-address=127.0.0.1'],
         });
+        // Recorder content scripts connect from the site's origin to localhost:8084.
+        // Chrome now requires local-network permission for that connection. Only
+        // recorder contexts opt in; other browser users keep Chrome's defaults.
+        if(allowLocalNetworkAccess) await context.grantPermissions(['local-network-access']);
         if(initScript)await context.addInitScript({content:initScript});
         const session=await context.browser().newBrowserCDPSession();
         const extensionIds=[];

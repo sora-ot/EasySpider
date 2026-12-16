@@ -146,17 +146,17 @@ def _selector(by, value):
     if by in (By.CSS_SELECTOR, "css selector"):
         return value
     if by in (By.ID, "id"):
-        return '[id=' + json.dumps(value) + ']'
+        return '[id=' + json.dumps(value, ensure_ascii=False) + ']'
     if by in (By.NAME, "name"):
-        return '[name=' + json.dumps(value) + ']'
+        return '[name=' + json.dumps(value, ensure_ascii=False) + ']'
     if by in (By.TAG_NAME, "tag name"):
         return value
     if by in (By.CLASS_NAME, "class name"):
         return "." + value
     if by == By.LINK_TEXT:
-        return 'a:text-is(' + json.dumps(value) + ')'
+        return 'a:text-is(' + json.dumps(value, ensure_ascii=False) + ')'
     if by == By.PARTIAL_LINK_TEXT:
-        return 'a:has-text(' + json.dumps(value) + ')'
+        return 'a:has-text(' + json.dumps(value, ensure_ascii=False) + ')'
     raise InvalidSelectorException(f"Unsupported locator strategy: {by}")
 
 
@@ -224,7 +224,14 @@ class PlaywrightChrome:
         return result
 
     def find_elements_in_current_frame(self, by=By.ID, value=None):
-        return self.find_elements(by, value, False)
+        # Bypass subclasses such as MyChrome that intentionally reset normal
+        # document lookups to the main frame. This method preserves the frame
+        # selected with switch_to.frame(), which is required for iframe waits.
+        return self._request("find", by, value, True, False)
+
+    def find_element_in_current_frame(self, by=By.ID, value=None):
+        result = self._request("find", by, value, False, False)
+        return result if isinstance(result, WebElement) else result[0]
 
     @property
     def current_url(self):

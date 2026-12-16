@@ -128,6 +128,35 @@ class PreprocessTests(unittest.TestCase):
         self.assert_populated_extraction(
             {"params": [field("current")], "paras": [field("old")]}, "current")
 
+    def test_wait_parameters_preserve_zero_and_disable_quick_extraction(self):
+        wait_xpath = '//*[@id="ready"]'
+        for iframe_index in (0, "0", 1, "1"):
+            for node_type in (1, 4):
+                for loop_type in (1, 2):
+                    for loop_first in (True, False):
+                        with self.subTest(iframe_index=iframe_index,
+                                          node_type=node_type,
+                                          loop_type=loop_type,
+                                          loop_first=loop_first):
+                            loop, extract = self.preprocess({
+                                "params": [{**field(), "nodeType": node_type,
+                                            "downloadPic": 0}],
+                                "waitElement": wait_xpath,
+                                "waitElementTime": 5,
+                                "waitElementIframeIndex": iframe_index,
+                            }, loop_type, loop_first)
+                            self.assertEqual(extract["waitElement"], wait_xpath)
+                            self.assertEqual(extract["waitElementTime"], 5)
+                            self.assertEqual(extract["waitElementIframeIndex"],
+                                             int(iframe_index))
+                            self.assertFalse(loop["quickExtractable"])
+
+    def test_legacy_wait_fields_get_independent_defaults(self):
+        _, extract = self.preprocess({"params": [field()]}, 1, True)
+        self.assertEqual(extract["waitElement"], "")
+        self.assertEqual(extract["waitElementTime"], 10)
+        self.assertEqual(extract["waitElementIframeIndex"], 0)
+
     def test_existing_optimization_guards_remain_active(self):
         for overrides in ({"iframe": True}, {"skipCount": 1}):
             for loop_first in (True, False):

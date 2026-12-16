@@ -135,13 +135,15 @@ class Runtime:
         staging = None
         try:
             target = self.downloads / Path(download.suggested_filename).name
+            staging = target.with_name(uuid.uuid4().hex + '.crdownload')
+            await download.save_as(str(staging))
+            # Choose the final path only after save_as completes. Do not yield
+            # between checking the name and publishing the complete file.
             stem, suffix = target.stem, target.suffix
             i = 2
             while target.exists():
                 target = target.with_name(f"{stem}_{i}{suffix}")
                 i += 1
-            staging = target.with_name(target.name + '.' + uuid.uuid4().hex + '.crdownload')
-            await download.save_as(str(staging))
             os.replace(staging, target)
         except Exception as exc:
             self.download_errors.append(str(exc))
@@ -356,7 +358,21 @@ class Runtime:
                 return self.wrap_element(handles[0])
             raise NoSuchElementException(f"Child element not found: {args[1]}")
         if action == "select_option":
-            return await self.action(el.select_option(**args[0], timeout=self.page_timeout * 1000))
+            option = args[0]
+            # Playwright replaces all selections. Selenium adds to a multiple
+            # select, including when switching between label, index and value.
+            indices = await el.evaluate("""(el, option) => {
+                if (!el.multiple) return null;
+                const [key, value] = Object.entries(option)[0];
+                const options = Array.from(el.options);
+                if (!options.some(o => o[key] === value)) return [];
+                return options.filter(o => o.selected || o[key] === value).map(o => o.index);
+            }""", option)
+            if indices == []:
+                raise NoSuchElementException(f"Option not found: {option}")
+            if indices is not None:
+                option = {"index": indices}
+            return await self.action(el.select_option(**option, timeout=self.page_timeout * 1000))
         if action == "css":
             return await el.evaluate("(el, name) => getComputedStyle(el).getPropertyValue(name)", args[0])
         raise NotImplementedError(action)
@@ -457,11 +473,11 @@ class Runtime:
             return next(key for key, page in self.pages.items() if page == self.page)
 
     async def window_size(self, action, width=None, height=None):
-        if action == "get":
-            return await self.page.evaluate("({width: outerWidth, height: outerHeight})")
         session = await self.context.new_cdp_session(self.page)
         try:
             window = await session.send("Browser.getWindowForTarget")
+            if action == "get":
+                return {key: window["bounds"][key] for key in ("width", "height")}
             bounds = {"windowState": "maximized"} if action == "maximize" else {"width": int(width), "height": int(height), "windowState": "normal"}
             await session.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": bounds})
         finally:

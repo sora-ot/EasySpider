@@ -15,7 +15,7 @@ from openpyxl import Workbook, load_workbook
 # import pandas as pd
 # import xlsxwriter
 import requests
-from urllib.parse import unquote, urlparse, urlsplit
+from urllib.parse import unquote, unquote_to_bytes, urlparse, urlsplit
 import pymysql
 from lxml import etree
 import smtplib
@@ -202,8 +202,31 @@ def detect_optimizable(param, ignoreWaitElement=True, waitElement=""):
 
 
 
-def _image_file_name(url):
-    """Build a portable basename without changing the URL used for the request."""
+IMAGE_EXTENSIONS = {
+    'image/avif': '.avif',
+    'image/bmp': '.bmp',
+    'image/gif': '.gif',
+    'image/jpeg': '.jpg',
+    'image/png': '.png',
+    'image/svg+xml': '.svg',
+    'image/tiff': '.tif',
+    'image/vnd.microsoft.icon': '.ico',
+    'image/webp': '.webp',
+    'image/x-icon': '.ico',
+}
+IMAGE_SUFFIXES = set(IMAGE_EXTENSIONS.values()) | {
+    '.apng', '.heic', '.heif', '.jfif', '.jpe', '.jpeg', '.jxl', '.svgz', '.tiff',
+}
+
+
+def _image_extension(media_type):
+    """Return the extension for a recognized image media type."""
+    media_type = (media_type or '').split(';', 1)[0].strip().lower()
+    return IMAGE_EXTENSIONS.get(media_type, '')
+
+
+def _image_file_name(url, default_extension=''):
+    """Build a portable basename and add an image extension when needed."""
     # Split before decoding so an encoded slash cannot create a subdirectory.
     file_name = unquote(urlsplit(url).path.rsplit('/', 1)[-1])
     file_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', file_name).rstrip(' .')
@@ -219,6 +242,10 @@ def _image_file_name(url):
     # Image extensions are short. Treat an excessively long suffix as the stem.
     if len(extension.encode('utf-8')) > 16:
         stem, extension = file_name, ''
+    if default_extension and extension.lower() not in IMAGE_SUFFIXES:
+        # Preserve an existing image suffix, while supplementing arbitrary suffixes
+        # such as .php or .aspx with the response's image type.
+        stem, extension = stem + extension, default_extension
     # The final name repeats this basename around a 36-character UUID. Limiting
     # each copy to 80 UTF-8 bytes keeps the whole component below 200 bytes,
     # leaving room for the directory on Windows and retaining the extension.
@@ -227,79 +254,78 @@ def _image_file_name(url):
     return (stem + extension).rstrip(' .') or 'image'
 
 
+def _decode_image_data(url):
+    metadata, payload = url[5:].split(",", 1)
+    media_type, *encodings = metadata.split(";")
+    data = unquote_to_bytes(payload)
+    if any(part.lower() == "base64" for part in encodings):
+        data = base64.b64decode(data)
+    return data, _image_extension(media_type) or ".png"
+
+
+def _request_image(driver, url):
+    session = requests.session()
+    try:
+        for cookie in driver.get_cookies():
+            scope = {key: cookie[key] for key in ("domain", "path", "secure") if key in cookie}
+            session.cookies.set(cookie["name"], cookie["value"], **scope)
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"}
+        response = session.get(url, headers=headers, timeout=(5, 15))
+        if response.status_code == requests.codes.ok:
+            return response.content, _image_extension(response.headers.get("Content-Type"))
+    except requests.RequestException:
+        pass
+    finally:
+        session.close()
+
+    # A protected image may be available only inside the current browser.
+    # Pass the URL as data, and signal completion even on a CORS or read error.
+    try:
+        data_url = driver.execute_async_script("""
+            const [url, done] = arguments;
+            fetch(url, {credentials: 'include', signal: AbortSignal.timeout(10000)})
+                .then(response => response.ok ? response.blob() : null)
+                .then(blob => {
+                    if (!blob || !blob.type.startsWith('image/')) return done(null);
+                    const reader = new FileReader();
+                    reader.onloadend = () => done(reader.result);
+                    reader.readAsDataURL(blob);
+                }).catch(() => done(null));
+        """, url)
+        if isinstance(data_url, str) and data_url.startswith("data:image/"):
+            return _decode_image_data(data_url)
+    except Exception:
+        # Navigation can interrupt the script. Try the rendered element below.
+        pass
+    return None, ".png"
+
+
 def download_image(browser, url, save_directory, element=None):
-    # 定义浏览器头信息
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-    }
-    if url.startswith("data:image"):
-        base64_data = url.split(",")[1]
-        image_data = base64.b64decode(base64_data)
-        # 提取文件名
-        file_name = str(uuid.uuid4()) + '.png'
-        # 构建保存路径
-        save_path = os.path.join(save_directory, file_name)
-        # 保存图片到本地
-        with open(save_path, 'wb') as file:
-            file.write(image_data)
-        browser.print_and_log("图片已成功下载到:", save_path)
-        browser.print_and_log(
-            "The image has been successfully downloaded to:", save_path)
-    elif is_valid_url(url):
-        try:
-            # 提取文件名
-            file_name = _image_file_name(url)
-
-            # 生成唯一的新文件名
-            new_file_name = file_name + '_' + \
-                str(uuid.uuid4()) + '_' + file_name
-
-            # 构建保存路径
-            save_path = os.path.join(save_directory, new_file_name)
-            # 发送 GET 请求获取图片数据，加载浏览器的cookies
-            s = requests.session()
-            cookies = browser.browser.get_cookies()
-            for cookie in cookies:
-                s.cookies.set(cookie['name'], cookie['value'])
-            response = s.get(url, headers=headers)
-            # 检查响应状态码是否为成功状态
-            if response.status_code == requests.codes.ok:
-                # 保存图片到本地
-                with open(save_path, 'wb') as file:
-                    file.write(response.content)
-                browser.print_and_log("图片已成功下载到:", save_path)
-                browser.print_and_log(
-                    "The image has been successfully downloaded to:", save_path)
-            else:
-                # browser.print_and_log(f"直接下载图片失败，状态码为:{response.status_code}，尝试使用Selenium下载图片...")
-                # browser.print_and_log(
-                    # f"Failed to download image directly, status code is: {response.status_code}, try to download image using Selenium...")
-                JS = "var xhr = new XMLHttpRequest(); xhr.open('GET', '" + url +"', true); xhr.responseType = 'blob'; xhr.onload = function() {var reader = new FileReader(); reader.readAsDataURL(xhr.response); reader.onloadend = function() { var base64data = reader.result;}}; xhr.send();"""
-                base64data = browser.browser.execute_script(JS)
-                if base64data:
-                    image_data = base64data.b64decode(base64data.split(",")[1])
-                    with open(save_path, 'wb') as file:
-                        file.write(image_data)
-                    browser.print_and_log("图片已成功下载到:", save_path)
-                    browser.print_and_log(
-                        "The image has been successfully downloaded to:", save_path)
-                else:
-                    browser.print_and_log("下载图片失败，只能使用元素截图功能下载图片。")
-                    browser.print_and_log("Failed to download image, can only download image using element screenshot function.")
-                    # 使用元素截图功能下载图片
-                    try:
-                        element.screenshot(save_path)
-                        browser.print_and_log("图片截图已保存到:", save_path)
-                        browser.print_and_log(
-                            "The image screenshot has been saved to:", save_path)
-                    except Exception as e:
-                        browser.print_and_log("下载图片失败|Error downloading image: ", e)
-        except Exception as e:
-            browser.print_and_log("下载图片失败|Error downloading image: ", e)
-    else:
-        browser.print_and_log("下载图片失败，请检查此图片链接是否有效:", url)
-        browser.print_and_log(
-            "Failed to download image, please check if this image link is valid:", url)
+    try:
+        if url.startswith("data:image/"):
+            image_data, extension = _decode_image_data(url)
+            name = str(uuid.uuid4()) + extension
+        elif is_valid_url(url):
+            image_data, extension = _request_image(browser.browser, url)
+            basename = _image_file_name(url, extension)
+            if image_data is None:
+                if element is None:
+                    raise ValueError("no rendered image available for screenshot")
+                basename = os.path.splitext(basename)[0] + ".png"
+            name = f"{basename}_{uuid.uuid4()}_{basename}"
+        else:
+            raise ValueError("invalid image URL")
+        save_path = os.path.join(save_directory, name)
+        if image_data is None:
+            element.screenshot(save_path)
+            browser.print_and_log("图片截图已保存到 | Image screenshot saved to:", save_path)
+        else:
+            with open(save_path, "wb") as file:
+                file.write(image_data)
+            browser.print_and_log("图片已成功下载到 | Image downloaded to:", save_path)
+    except Exception as exc:
+        browser.print_and_log("下载图片失败 | Error downloading image:", exc)
 
 
 def get_output_code(output):
