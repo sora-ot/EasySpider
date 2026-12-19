@@ -1696,6 +1696,14 @@ app.whenReady().then(() => {
     });
     ipcMain.on("start-design", handleOpenBrowser);
     ipcMain.on("start-invoke", handleOpenInvoke);
+    const studio = require("./ai_studio/desktop");
+    ipcMain.on("start-ai-studio", event => {
+        if (event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame ||
+            new URL(event.senderFrame.url).origin !== designerOrigin) return;
+        studio.open(mainWindow, task_server.getDir(), chromeBinaryPath, iconPath)
+            .catch(err => dialog.showErrorBox("AI 流程工作台", err.message));
+    });
+    app.on("before-quit", studio.stop);
     ipcMain.on("accept-agreement", function (event, arg) {
         config.copyright = 1;
         fs.writeFileSync(

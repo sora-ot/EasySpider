@@ -80,6 +80,9 @@ let app = Vue.createApp({
                 window.electronAPI.startDesign(lang, '', mobile);
             }
         },
+        startStudio() {
+            window.electronAPI.startStudio();
+        },
         startInvoke(lang) {
             window.electronAPI.startInvoke(lang);
         }
