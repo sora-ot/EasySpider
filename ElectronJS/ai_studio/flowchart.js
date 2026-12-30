@@ -14,6 +14,9 @@ window.WorkflowDiagram = (() => {
   const viewport = byId('workflow-viewport'), stage = byId('workflow-stage');
   const surface = byId('workflow-surface'), canvas = byId('workflow-nodes');
   const svg = byId('workflow-links'), inspector = byId('workflow-inspector');
+  const preview = byId('workflow-preview'), large = byId('workflow-large');
+  const expand = byId('workflow-expand'), hint = preview.querySelector('.wf-readonly');
+  let inlineView, drag, suppressClick = false;
 
   function element(tag, className, value) {
     const item = document.createElement(tag);
@@ -31,6 +34,71 @@ window.WorkflowDiagram = (() => {
     return text.length > length ? text.slice(0, length - 1) + '…' : text;
   }
   function kind(node) { return kinds[node.option] || ['custom', '原版操作', '⋯']; }
+  function describeNode(node) {
+    if (node && typeof node.description === 'string' && node.description.trim()) {
+      return node.description.trim();
+    }
+    const p = node?.parameters || {};
+    const action = p.v2Action && typeof p.v2Action === 'object' ? p.v2Action : {};
+    const bridges = {
+      navigation_before: '点击前验证目标元素，并记录页面、标签页和导航状态，供点击后的导航校验使用。',
+      navigation_after: '点击后等待页面或新标签页导航稳定，并同步当前浏览器状态。',
+      wait: '等待指定 XPath 或 JavaScript 条件成立，超时后报告等待失败。',
+      assert: '验证指定条件成立。条件不满足时报告流程错误，防止流程静默产生错误结果。',
+      step_probe: '在回放前检查目标定位器是否匹配并记录诊断证据，不执行网页操作。',
+      page_snapshot: '保存当前页面快照，供回放诊断和故障修复使用。',
+      load_inputs: '加载任务输入表格，并把当前数据写入运行时上下文。',
+      input: '使用受控浏览器动作填写页面元素，并核对填写结果。',
+      keypress: '向指定页面元素发送键盘按键。',
+      extract_rows: '运行受控页面脚本生成多行数据，并写入采集结果。'
+    };
+    if (Number(node?.option) === 5 && bridges[action.op]) return bridges[action.op];
+    if (Number(node?.option) === 5) {
+      return ({
+        0: `执行当前节点中的 JavaScript 自定义操作${node.title ? `“${node.title}”` : ''}，可在脚本内容中查看具体逻辑。`,
+        2: `在当前循环元素上执行 JavaScript 自定义操作${node.title ? `“${node.title}”` : ''}，可在脚本内容中查看具体逻辑。`,
+        3: '退出当前循环。',
+        4: '跳过当前循环迭代，继续下一轮。',
+        8: '刷新当前页面，并继续执行后续步骤。',
+        10: '清空当前缓存的字段值。',
+        11: '按当前字段缓存生成一行采集结果。'
+      })[p.codeMode] || '执行 EasySpider 自定义操作。';
+    }
+    if (Number(node?.option) === 0) return '流程根节点，按顺序组织任务中的全部步骤。';
+    if (Number(node?.option) === 1) return '打开指定网页，并设置页面加载等待和初始页面状态。';
+    if (Number(node?.option) === 2) return '定位并点击网页元素，可按设置处理导航、新标签页和点击后等待。';
+    if (Number(node?.option) === 3) return '从当前页面或当前循环元素提取配置字段，并按设置写入一行结果。';
+    if (Number(node?.option) === 4) return '定位输入控件并填写指定内容，可使用循环值或任务输入数据。';
+    if (Number(node?.option) === 6) return '在原生下拉控件中选择指定选项。';
+    if (Number(node?.option) === 7) return '将鼠标移动到指定网页元素上，触发悬停相关交互。';
+    if (Number(node?.option) === 8) {
+      return ({
+        0: '按单元素或结束条件重复执行循环体。',
+        1: '遍历 XPath 匹配到的网页元素列表，逐项执行循环体。',
+        2: '按固定元素 XPath 列表逐项执行循环体。',
+        3: '遍历文本列表，逐项执行循环体。',
+        4: '遍历网址列表，逐项执行循环体。',
+        5: '按 JavaScript 条件结果重复执行循环体。',
+        6: '按系统命令结果重复执行循环体。',
+        7: '按 Python 表达式结果重复执行循环体。'
+      })[p.loopType] || '重复执行循环体中的步骤。';
+    }
+    if (Number(node?.option) === 9) return '按从左到右的条件分支顺序判断，并执行满足条件的分支。';
+    if (Number(node?.option) === 10) {
+      return ({
+        0: '默认分支，不附加条件。',
+        1: '当前页面包含指定文字时执行该分支。',
+        2: '当前页面存在指定元素时执行该分支。',
+        3: '当前循环元素包含指定文字时执行该分支。',
+        4: '当前循环元素存在指定元素时执行该分支。',
+        5: 'JavaScript 条件返回真时执行该分支。',
+        6: '系统命令条件返回真时执行该分支。',
+        7: '当前循环元素的 JavaScript 条件返回真时执行该分支。',
+        8: 'Python 表达式条件返回真时执行该分支。'
+      })[p.class] || '按 EasySpider 条件执行该分支。';
+    }
+    return '执行该 EasySpider 流程节点。';
+  }
   function pageLoop(node) {
     return node.option === 8 && Number(node.parameters?.loopType) === 0 &&
       (node.sequence || []).some(id => {
@@ -156,7 +224,8 @@ window.WorkflowDiagram = (() => {
     const heading = element('div', `wf-inspector-heading wf-kind-${name}`);
     heading.append(element('span', 'wf-detail-icon', icon), element('span', '', `${label} · #${selected}`));
     inspector.append(heading, element('h3', 'wf-detail-title', node.title || label),
-      element('p', 'wf-detail-description', summary(node)));
+      element('p', 'wf-detail-description', describeNode(node)),
+      element('p', 'wf-detail-summary', summary(node)));
     const data = element('dl', 'wf-detail-data'); inspector.append(data);
     detail('等待时间', p.wait === undefined ? null : `${p.wait} 秒`, data);
     if (node.option === 1) detail('网址', p.useLoop ? '使用循环中的网址' : p.links || p.url || task.url, data);
@@ -189,10 +258,23 @@ window.WorkflowDiagram = (() => {
       inspector.append(fields);
     }
     const locators = [];
-    if (p.xpath) locators.push(['节点 XPath', p.xpath]);
-    if (node.option === 10 && Number(p.class) === 2 && p.value) locators.push(['条件 XPath', p.value]);
+    function addPaths(label, primary, alternatives) {
+      if (!primary) return;
+      locators.push([label, primary]);
+      (alternatives || []).forEach((path, i) => locators.push([label + ' · 备用 ' + (i + 1), path]));
+    }
+    if (node.option === 8 && Number(p.loopType) === 2) {
+      (p.pathList || '').split('\n').forEach((path, i) =>
+        addPaths('第 ' + (i + 1) + ' 行', path, p.pathListFallbackXPaths?.[i]));
+    } else {
+      addPaths('节点 XPath', p.xpath, p.fallbackXPaths);
+    }
+    if (p.v2Action) addPaths('动作 XPath', p.v2Action.xpath, p.v2Action.fallback_xpaths);
+    addPaths('等待元素', p.waitElement, p.waitElementFallbackXPaths);
+    if (node.option === 8) addPaths('退出判断', p.exitElement, p.exitElementFallbackXPaths);
+    if (node.option === 10 && [2,4].includes(Number(p.class))) addPaths('条件 XPath', p.value, p.fallbackXPaths);
     if (node.option === 3) for (const field of p.params || [])
-      if (field.relativeXPath) locators.push([field.name, field.relativeXPath]);
+      addPaths(field.name, field.relativeXPath, field.fallbackXPaths);
     if (locators.length) {
       const disclosure = element('details', 'wf-locators');
       disclosure.append(element('summary', '', '查看定位信息'));
@@ -238,17 +320,40 @@ window.WorkflowDiagram = (() => {
         'stroke-linecap': 'round', 'stroke-linejoin': 'round',
         'marker-end': `url(#${type === 'repeat' ? 'wf-repeat-arrow' : 'wf-arrow'})`}));
     }
-    stage.style.width = Math.ceil(width * scale) + 'px';
-    stage.style.height = Math.ceil(height * scale) + 'px';
+    sizeStage();
   }
-  function zoom(value, fit = false) {
-    scale = Math.max(.3, Math.min(1.75, value)); fitMode = fit;
-    surface.style.transform = `scale(${scale})`;
-    byId('workflow-zoom-value').textContent = Math.round(scale * 100) + '%'; redraw();
+  function sizeStage() {
+    // Keep space around a short workflow so it can be panned in either direction.
+    const x = large.open ? viewport.clientWidth : 0;
+    const y = large.open ? viewport.clientHeight : 0;
+    surface.style.left = x + 'px';
+    surface.style.top = y + 'px';
+    stage.style.width = Math.ceil(surface.offsetWidth * scale + 2*x) + 'px';
+    stage.style.height = Math.ceil(surface.offsetHeight * scale + 2*y) + 'px';
+  }
+  function zoom(value, fit = false, anchor = null) {
+    const before = surface.getBoundingClientRect();
+    const bounds = viewport.getBoundingClientRect();
+    const x = anchor?.clientX ?? bounds.left + viewport.clientWidth / 2;
+    const y = anchor?.clientY ?? bounds.top + viewport.clientHeight / 2;
+    const oldScale = scale;
+    scale = Math.max(.1, Math.min(large.open ? 4 : 1.75, value));
+    fitMode = fit;
+    surface.style.transform = 'scale(' + scale + ')';
+    byId('workflow-zoom-value').textContent = Math.round(scale * 100) + '%';
+    sizeStage();
+    if (large.open && !fit) {
+      const after = surface.getBoundingClientRect();
+      viewport.scrollBy(after.left + (x - before.left) * scale / oldScale - x,
+                        after.top + (y - before.top) * scale / oldScale - y);
+    }
   }
   function fit() {
-    if (task && viewport.clientWidth && surface.offsetWidth)
-      zoom(Math.min(1, (viewport.clientWidth - 32) / surface.offsetWidth), true);
+    if (!task || !viewport.clientWidth || !surface.offsetWidth) return;
+    zoom(Math.min(1, (viewport.clientWidth - 32) / surface.offsetWidth), true);
+    if (large.open) viewport.scrollTo((viewport.scrollWidth - viewport.clientWidth) / 2,
+      viewport.clientHeight - Math.max(12,(viewport.clientHeight - surface.offsetHeight * scale) / 2));
+    else viewport.scrollLeft = 0;
   }
   function render(value, result) {
     task = value;
@@ -277,10 +382,12 @@ window.WorkflowDiagram = (() => {
     const current = generation;
     requestAnimationFrame(() => {
       if (current !== generation || !task) return;
-      if (fitMode) fit(); else redraw();
+      if (fitMode) fit();
+      redraw();
     });
   }
   function clear() {
+    if (large.open) large.close();
     task = null; signature = ''; selected = null; generation++;
     links = []; nodes.clear(); visited.clear(); canvas.replaceChildren(); svg.replaceChildren();
     inspector.replaceChildren(); byId('workflow-summary').replaceChildren();
@@ -288,7 +395,68 @@ window.WorkflowDiagram = (() => {
   }
   byId('workflow-zoom-out').onclick = () => zoom(scale - .1);
   byId('workflow-zoom-in').onclick = () => zoom(scale + .1);
-  byId('workflow-fit').onclick = () => { fit(); viewport.scrollLeft = 0; };
-  new ResizeObserver(() => { if (task && fitMode) fit(); }).observe(viewport);
+  byId('workflow-fit').onclick = fit;
+  expand.onclick = () => {
+    if (large.open) { large.close(); return; }
+    inlineView = {scale, fitMode, x:viewport.scrollLeft, y:viewport.scrollTop};
+    large.append(preview);
+    expand.textContent = '退出大图';
+    hint.textContent = '滚轮缩放 · 按住拖动 · Esc 退出';
+    large.showModal();
+    fit();
+    redraw();
+    viewport.focus({preventScroll:true});
+  };
+  large.onclose = () => {
+    large.before(preview);
+    expand.textContent = '查看大图';
+    hint.textContent = '只读预览';
+    drag = null;
+    viewport.classList.remove('dragging');
+    if (task) {
+      zoom(inlineView.scale,inlineView.fitMode);
+      redraw();
+      viewport.scrollTo(inlineView.x,inlineView.y);
+      expand.focus({preventScroll:true});
+    }
+  };
+  viewport.addEventListener('wheel', event => {
+    if (!large.open || !event.deltaY) return;
+    event.preventDefault();
+    const delta = event.deltaY * (event.deltaMode === 0 ? 1 : 24);
+    zoom(scale * Math.exp(-Math.max(-200,Math.min(200,delta)) * .0018), false, event);
+  }, {passive:false});
+  viewport.onpointerdown = event => {
+    if (!large.open || !event.isPrimary || event.button !== 0) return;
+    suppressClick = false;
+    drag = {id:event.pointerId, x:event.clientX, y:event.clientY,
+      left:viewport.scrollLeft, top:viewport.scrollTop, moved:false};
+  };
+  viewport.onpointermove = event => {
+    if (!drag || drag.id !== event.pointerId || !(event.buttons & 1)) return;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (!drag.moved) {
+      if (Math.hypot(dx,dy) < 4) return;
+      drag.moved = true;
+      viewport.setPointerCapture(drag.id);
+      viewport.classList.add('dragging');
+    }
+    viewport.scrollTo(drag.left - dx,drag.top - dy);
+  };
+  viewport.onpointerup = viewport.onpointercancel = viewport.onlostpointercapture = event => {
+    if (drag?.id !== event.pointerId) return;
+    suppressClick = drag.moved;
+    drag = null;
+    viewport.classList.remove('dragging');
+  };
+  viewport.addEventListener('click', event => {
+    if (suppressClick && event.detail) event.stopPropagation();
+    suppressClick = false;
+  }, true);
+  new ResizeObserver(() => {
+    if (!task) return;
+    if (fitMode) fit();
+    else if (large.open) sizeStage();
+  }).observe(viewport);
   return {render, clear};
 })();

@@ -22,9 +22,22 @@ from generic_workflow import (
     _custom_params,
     _node,
 )
-from project_paths import EASYSPIDER_ROOT, CHROME_DIR, ROOT as BASE, EXECUTE_DIR, LEGACY
+from project_paths import EASYSPIDER_ROOT, CHROME_DIR, ROOT as BASE, EXECUTE_DIR, LEGACY, native_executor
 
-EXECUTOR = EXECUTE_DIR / 'easyspider_executestage.py'
+EXECUTOR_SCRIPT = EXECUTE_DIR / 'easyspider_executestage.py'
+
+
+def _executor_command() -> tuple[list[str], Path]:
+    """Use the packaged native executor, with source execution for development."""
+    native = native_executor()
+    if native:
+        return [str(native)], native
+    if EXECUTOR_SCRIPT.is_file():
+        return [sys.executable, '-u', '-X', 'utf8', str(EXECUTOR_SCRIPT)], EXECUTOR_SCRIPT
+    raise FileNotFoundError(
+        'EasySpider execution stage is missing. Set EASYSPIDER_EXECUTOR or provide '
+        'ExecuteStage/easyspider_executestage.py.'
+    )
 
 
 def _normalize_excel_cell(value):
@@ -215,7 +228,8 @@ def _runtime_task(task, inputs, *, diagnostic=False):
                     probe_target = 'hover'
                     probe_xpath = params['xpath']
                 if probe_target:
-                    scope_id = _enclosing_xpath_loop_id(task['graph'], child_id) if probe_xpath.startswith('.') else None
+                    relative = opt in (2, 7) and params.get("useLoop")
+                    scope_id = _enclosing_xpath_loop_id(task['graph'], child_id) if relative or probe_xpath.startswith('.') else None
                     probe_title = f'__probe_{step_id or child_id}_{len(task["graph"])}'
                     probe_action = {
                         'op': 'step_probe',
@@ -223,7 +237,13 @@ def _runtime_task(task, inputs, *, diagnostic=False):
                         'target_op': probe_target,
                         'xpath': probe_xpath,
                         'scope_id': scope_id,
+                        'fallback_xpaths': params.get('fallbackXPaths', []),
                     }
+                    if 'framePath' in params:
+                        from browser_backend import normalize_path
+                        probe_action['frame_path'] = normalize_path(params['framePath'])
+                    elif params.get('iframe'):
+                        probe_action['legacy_iframe'] = True
                     probe_idx = _add_bridge(task['graph'], probe_action, parent['index'], probe_title, step_id=step_id)
                     # _add_bridge appends probe_idx to parent['sequence']; place it strictly before child_id.
                     new_sequence.append(probe_idx)
@@ -295,7 +315,8 @@ def run_task(task, *, output_dir=None, headless=True, timeout=180, profile=None,
         'webserver_address':'http://127.0.0.1','webserver_port':8074,
         'user_data_folder':'./user_data','absolute_user_data_folder':str(output_dir/'profile'),
         'debug':False,'mysql_config_path':'./mysql_config.json'}),encoding='utf-8')
-    command=[sys.executable,'-X','utf8',str(EXECUTOR),'--ids','[1]',
+    executor_command, executor_path = _executor_command()
+    command=executor_command + ['--ids','[1]',
         '--read_type','local','--headless','1' if headless else '0','--keyboard','0',
         '--user_data','1' if profile else '0']
     if profile:
@@ -303,18 +324,26 @@ def run_task(task, *, output_dir=None, headless=True, timeout=180, profile=None,
     env={**os.environ,'PYTHONIOENCODING':'utf-8','PYTHONDONTWRITEBYTECODE':'1',
         'AI_RPA_V2_SANDBOX':'1',
         'EASYSPIDER_DATA_DIR':str(output_dir),'EASYSPIDER_STUDIO_DATA':str(BASE),
-        'EASYSPIDER_CHROME_BINARY':os.environ.get('AI_RPA_CHROME_BINARY',str(CHROME_DIR/'chrome.exe'))}
-    before=hashlib.sha256(EXECUTOR.read_bytes()).hexdigest()
+        'EASYSPIDER_CHROME_BINARY':os.environ.get('AI_RPA_CHROME_BINARY',
+            str(CHROME_DIR / ('chrome.exe' if os.name == 'nt' else 'chrome')))}
+    if executor_path == EXECUTOR_SCRIPT:
+        env['PYTHONPATH'] = str(Path(__file__).resolve().parent) + os.pathsep + os.environ.get('PYTHONPATH','')
+    before=hashlib.sha256(executor_path.read_bytes()).hexdigest()
     timed_out = False
     with (output_dir/'executor.log').open('wb') as log:
-        process=subprocess.Popen(command,cwd=output_dir,env=env,stdout=log,stderr=subprocess.STDOUT)
+        # In desktop mode the parent watcher owns stdin. Inheriting its pending
+        # pipe read can block Python startup on Windows, before the first log line.
+        process = subprocess.Popen(
+            command, cwd=output_dir, env=env, stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT,
+        )
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             if os.name == 'nt':
                 subprocess.run(['taskkill','/PID',str(process.pid),'/T','/F'],
-                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             if process.poll() is None: process.kill()
             process.wait()
     text=(output_dir/'executor.log').read_text(encoding='utf-8',errors='replace')
@@ -351,14 +380,16 @@ def run_task(task, *, output_dir=None, headless=True, timeout=180, profile=None,
     if (output_dir/'last_snapshot.json').exists():
         last_snapshot = json.loads((output_dir/'last_snapshot.json').read_text(encoding='utf-8'))
     log_trace = _parse_executor_log_trace(text)
-    manifest={'ok':process.returncode==0 and not errors and 'Browser backend: Playwright' in text,
+    executor_started = 'Browser backend: Playwright' in text
+    manifest={'ok':process.returncode==0 and not errors and executor_started,
+        'executor_started':executor_started, 'timeout_seconds':timeout,
         'returncode':process.returncode,'errors':errors,'rows':rows,'events':events,
         'log_trace':log_trace,
         'failure_snapshot_path':str(output_dir/'failure_snapshot.json') if failure_snapshot else None,
         'last_snapshot_path':str(output_dir/'last_snapshot.json') if last_snapshot else None,
         'failure_snapshot':failure_snapshot,'last_snapshot':last_snapshot,
         'output_dir':str(output_dir),'executor_sha256':before,
-        'executor_unchanged':before==hashlib.sha256(EXECUTOR.read_bytes()).hexdigest(),
+        'executor_unchanged':before==hashlib.sha256(executor_path.read_bytes()).hexdigest(),
         'output_file':str(output) if output.exists() else None,'timed_out':timed_out}
     if not manifest['executor_unchanged']:
         manifest['ok']=False
@@ -382,11 +413,14 @@ def main():
                         help='Repair mode override: off, hybrid, adaptive, full, single_patch, no_snapshot, baseline_rewrite')
     parser.add_argument('--repair-rounds', type=int, default=0,
                         help='Max repair rounds override (1-5)')
+    parser.add_argument('--repair-timeout', type=int, help='Total hybrid repair budget in seconds (60-3600)')
     parser.add_argument('--min-rows', type=int, default=-1,
                         help='Minimum rows required for extraction workflows (default: 1 if fields exist else 0)')
     parser.add_argument('--save-repaired', default='',
                         help='Optional output path to save the repaired native task JSON')
     args = parser.parse_args()
+    if args.repair_timeout is not None and not 60 <= args.repair_timeout <= 3600:
+        parser.error("--repair-timeout must be between 60 and 3600")
     data = json.loads(Path(args.file).read_text(encoding='utf-8'))
     task = data if data.get('taskMode') == 'generic' else compile_generic_workflow(data)
     use_diag = bool(args.diagnostic or args.repair)
@@ -419,7 +453,7 @@ def main():
                 min_rows=min_rows,
                 max_rounds=rounds,
                 headless=not args.visible,
-                timeout=args.timeout,
+                timeout=args.repair_timeout if mode == 'hybrid' else args.timeout,
                 profile=args.profile,
             )
             if report.get('repaired') and args.save_repaired:

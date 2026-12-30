@@ -1,10 +1,47 @@
-const {BrowserWindow} = require('electron');
+const {BrowserWindow, app} = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawn} = require('node:child_process');
 const readline = require('node:readline');
 
 let service, starting, studio, quitting = false;
+
+function resourceRoot() {
+    if (app.isPackaged) return process.resourcesPath;
+    return path.resolve(__dirname, '..', '..');
+}
+
+function studioSourceRoot() {
+    if (app.isPackaged) return path.join(process.resourcesPath, 'app', 'ai_studio');
+    return __dirname;
+}
+
+function executorPath(chrome) {
+    if (process.env.EASYSPIDER_EXECUTOR && fs.existsSync(process.env.EASYSPIDER_EXECUTOR)) {
+        return path.resolve(process.env.EASYSPIDER_EXECUTOR);
+    }
+    const candidates = process.platform === 'win32'
+        ? [path.join(path.dirname(chrome), 'easyspider_executestage.exe'),
+            path.join(resourceRoot(), 'chrome_win64', 'easyspider_executestage.exe')]
+        : process.platform === 'darwin'
+            ? [path.join(__dirname, 'easyspider_executestage'),
+                path.join(resourceRoot(), 'app', 'easyspider_executestage'),
+                path.join(resourceRoot(), 'easyspider_executestage')]
+            : [path.join(path.dirname(chrome), 'easyspider_executestage'),
+                path.join(resourceRoot(), 'chrome_linux64', 'easyspider_executestage')];
+    return candidates.find(candidate => fs.existsSync(candidate)) || '';
+}
+
+function serverExecutable() {
+    const configured = process.env.EASYSPIDER_AI_STUDIO_SERVER;
+    if (configured && fs.existsSync(configured)) return path.resolve(configured);
+    const name = process.platform === 'win32' ? 'ai_studio_server.exe' : 'ai_studio_server';
+    const candidates = [
+        path.join(resourceRoot(), 'ai_studio_server', name),
+        path.join(resourceRoot(), 'ai_studio_server', 'ai_studio_server', name),
+    ];
+    return candidates.find(candidate => fs.existsSync(candidate)) || '';
+}
 
 function interpreters() {
     if (process.env.EASYSPIDER_AI_PYTHON) return [process.env.EASYSPIDER_AI_PYTHON];
@@ -17,13 +54,17 @@ function interpreters() {
     return [...new Set(candidates.filter(p => fs.existsSync(p))), process.platform === 'win32' ? 'python' : 'python3'];
 }
 
-function launch(python, dataRoot, chrome) {
+function launch(command, dataRoot, chrome) {
     return new Promise((resolve, reject) => {
-        const child = spawn(python, ['-X', 'utf8', '-B', '-u', path.join(__dirname, 'server.py'),
-            '--port', '0', '--desktop'], {
+        const child = spawn(command[0], command.slice(1), {
             cwd: __dirname, windowsHide:true, stdio:['pipe','pipe','pipe'],
-            env:{...process.env, EASYSPIDER_DATA_DIR:dataRoot, EASYSPIDER_STUDIO_DATA:path.join(dataRoot,'Data','ai_studio'),
-                EASYSPIDER_APP_RESOURCES:path.dirname(__dirname), AI_RPA_CHROME_BINARY:chrome}
+            env:{...process.env, EASYSPIDER_DATA_DIR:dataRoot,
+                EASYSPIDER_STUDIO_DATA:path.join(dataRoot,'Data','ai_studio'),
+                EASYSPIDER_APP_RESOURCES:resourceRoot(),
+                EASYSPIDER_STUDIO_SOURCE:studioSourceRoot(),
+                EASYSPIDER_EXECUTE_DIR:resourceRoot(),
+                EASYSPIDER_EXECUTOR:executorPath(chrome),
+                AI_RPA_CHROME_BINARY:chrome}
         });
         service = child;
         let ready = false, tail = '';
@@ -52,12 +93,18 @@ function launch(python, dataRoot, chrome) {
 
 async function start(dataRoot, chrome) {
     let failure;
-    for (const python of interpreters()) {
-        if (quitting) throw new Error('EasySpider 正在退出');
-        try { return await launch(python, dataRoot, chrome); }
+    const bundled = serverExecutable();
+    if (bundled) {
+        try { return await launch([bundled, '--port', '0', '--desktop'], dataRoot, chrome); }
         catch (err) { failure = err; }
     }
-    throw new Error('请将 EASYSPIDER_AI_PYTHON 指向安装了 EasySpider 执行依赖的 Python 解释器。\n' + failure.message);
+    for (const python of interpreters()) {
+        if (quitting) throw new Error('EasySpider is quitting');
+        try { return await launch([python, '-X', 'utf8', '-B', '-u', path.join(__dirname, 'server.py'),
+            '--port', '0', '--desktop'], dataRoot, chrome); }
+        catch (err) { failure = err; }
+    }
+    throw new Error('AI Studio requires a bundled server or EASYSPIDER_AI_PYTHON.\\n' + failure.message);
 }
 
 exports.open = async function(main, dataRoot, chrome, icon) {

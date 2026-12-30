@@ -57,6 +57,7 @@ except:
     print("OCR recognition cannot be used in the current environment (ddddocr library is missing), please use the executor with ddddocr 'easyspider_executestage_full' to run the task which requires OCR recognition.")
 from urllib.parse import urljoin
 from lxml import etree, html
+from frame_context import FrameError, in_document
 try:
     import pandas as pd
 except:
@@ -124,8 +125,53 @@ DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
 os.chdir(DATA_DIRECTORY)
 
 
-def _wait_for_element_in_document(browser, xpath, timeout, iframe_index):
+def _choose_xpath(primary, alternatives, lookup, *, expand=None, log=None):
+    """Only an empty lookup permits another path. Never wrap an action in this loop."""
+    if not alternatives:
+        return primary, lookup(primary)
+    if not isinstance(alternatives, list):
+        raise ValueError("fallbackXPaths must be an ordered list")
+    for rank, raw in enumerate([primary, *alternatives]):
+        if rank and (not isinstance(raw, str) or not raw.strip()):
+            continue
+        path = expand(raw) if rank and expand else raw
+        # Some drivers treat invalid selectors as empty results. Fail closed.
+        etree.XPath(path)
+        hits = lookup(path)
+        if hits:
+            if rank and log:
+                log(f"使用备用 XPath {rank} | XPath fallback {rank}: {path}")
+            return path, hits
+    return primary, []
+
+
+def _one_xpath(primary, alternatives, lookup, **kwargs):
+    if not alternatives:
+        return primary, lookup(primary)
+
+    def find(path):
+        try:
+            return [lookup(path)]
+        except NoSuchElementException:
+            return []
+
+    path, matches = _choose_xpath(primary, alternatives, find, **kwargs)
+    if not matches:
+        raise NoSuchElementException(f"Element not found: xpath={primary}")
+    return path, matches[0]
+
+
+def _fixed_fallbacks(params, index):
+    groups = params.get("pathListFallbackXPaths") or []
+    return groups[index] if index < len(groups) else []
+
+
+def _wait_for_element_in_document(browser, xpath, timeout, iframe_index, alternatives=None, log=None, expand=None):
     """Wait for an XPath in the main document or a selected direct iframe."""
+    if getattr(browser, "_active_frame_path", None) is not None:
+        return WebDriverWait(browser, timeout).until(lambda driver: _one_xpath(
+            xpath, alternatives, lambda path: driver.find_element_in_current_frame(By.XPATH, path),
+            log=log, expand=expand)[1])
     browser.switch_to.default_content()
     browser.iframe_env = False
     try:
@@ -138,7 +184,8 @@ def _wait_for_element_in_document(browser, xpath, timeout, iframe_index):
                     return False
                 driver.switch_to.frame(frames[iframe_index - 1])
             # MyChrome.find_element would reset to the main document.
-            return driver.find_element_in_current_frame(By.XPATH, xpath)
+            return _one_xpath(xpath, alternatives,
+                              lambda path: driver.find_element_in_current_frame(By.XPATH, path), log=log, expand=expand)[1]
 
         WebDriverWait(browser, timeout).until(locate)
     finally:
@@ -234,6 +281,11 @@ class BrowserThread(Thread):
         self.monitor_thread.start()
         # self.browser.get('about:blank')
         self.procedure = service["graph"]  # 程序执行流程
+        self.has_frame_paths = any(
+            p.get("framePath") or any(field.get("framePath") for field in (p.get("params") or [])
+                                      if isinstance(field, dict))
+            for p in (node["parameters"] for node in self.procedure)
+        )
         self.maxViewLength = service.get("maxViewLength", 15)  # 最大显示长度
         self.outputFormat = service.get("outputFormat", "csv")  # 输出格式
         self.save_threshold = service.get("saveThreshold", 10)  # 保存最低阈值
@@ -344,6 +396,7 @@ class BrowserThread(Thread):
                         self.print_and_log(f"您的任务版本号为{self.task_version}，循环点击不支持相对XPath写法，已自动切换为纯循环的XPath")
             elif option == GraphOption.Extract.value:  # 提取数据操作
                 parameters["recordASField"] = 0
+                parameters["frameStepId"] = node.get("v2StepId")
                 parameters["params"] = parameters.get("params", parameters.get("paras"))  # 兼容0.5.0及以下版本的EasySpider
                 parameters["clear"] = parameters.get("clear", 0)
                 parameters["newLine"] = parameters.get("newLine", 1)
@@ -372,7 +425,7 @@ class BrowserThread(Thread):
                                            "function of the program is to read the latest generated picture, then use "
                                            "a good model, such as PaddleOCR to recognize the picture, and then return "
                                            "the return value as a parameter output to the program.")
-                    param["optimizable"] = detect_optimizable(param)
+                    param["optimizable"] = not (parameters.get("framePath") or "framePath" in param) and detect_optimizable(param)
             elif option == GraphOption.Input.value:  # 输入文字
                 parameters['index'] = parameters.get('index', 0)
             elif option == GraphOption.Custom.value:  # 自定义操作
@@ -397,7 +450,7 @@ class BrowserThread(Thread):
 
                     waitElement = self.procedure[node["sequence"][0]]["parameters"].get("waitElement", "")
 
-                    if parameters["iframe"] or not params or waitElement:
+                    if parameters["iframe"] or parameters.get("framePath") or extract_parameters.get("framePath") or not params or waitElement:
                         parameters["quickExtractable"] = False  # iframe、空字段列表或等待元素时不可以快速提取
                     else:
                         parameters["quickExtractable"] = True  # 先假设可以快速提取
@@ -408,7 +461,7 @@ class BrowserThread(Thread):
                     for param in params:
                         optimizable = detect_optimizable(param, ignoreWaitElement=False, waitElement=waitElement)
                         param['iframe'] = param.get('iframe', False)
-                        if param["iframe"] and not param["relative"]:  # 如果是iframe，那么不可以快速提取
+                        if "framePath" in param or (param["iframe"] and not param["relative"]):  # 如果是iframe，那么不可以快速提取
                             optimizable = False
                         if not optimizable:  # 如果有一个不满足优化条件，那么就不能快速提取
                             parameters["quickExtractable"] = False
@@ -447,6 +500,9 @@ class BrowserThread(Thread):
                             #     xpath = "/html/body" + xpath
                             node["parameters"]["quickParams"].append({
                                 "name": param["name"],
+                                "locator": "." + param["relativeXPath"] if param["relative"] else param["relativeXPath"],
+                                "suffix": content_type,
+                                "fallbackXPaths": param.get("fallbackXPaths", []),
                                 "relative": param["relative"],
                                 "xpath": xpath,
                                 "nodeType": param["nodeType"],
@@ -777,7 +833,9 @@ class BrowserThread(Thread):
         # self.print_and_log(codeMode, code)
         # 将value中的Field[""]替换为outputParameters中的键值
         code = replace_field_values(code, self.outputParameters, self)
-        if iframe and self.browser.iframe_env == False:
+        if getattr(self.browser, "_active_frame_path", None) is not None:
+            pass  # Already entered the exact document, including for bridge code.
+        elif iframe and self.browser.iframe_env == False:
             # 获取所有的 iframe
             self.browser.switch_to.default_content()
             iframes = self.browser.find_elements(
@@ -805,6 +863,8 @@ class BrowserThread(Thread):
                 output = ""
                 self.print_and_log("执行下面的代码时出错:" + code, "，错误为：", str(e))
                 self.print_and_log("Error executing the following code:" + code, ", error is:", str(e))
+                if getattr(self.browser, "_active_frame_path", None):
+                    raise
         elif int(codeMode) == 2:
             self.recordLog("Execute JavaScript for element:" + code)
             self.recordLog("对元素执行JavaScript:" + code)
@@ -815,6 +875,8 @@ class BrowserThread(Thread):
                 output = ""
                 self.print_and_log("执行下面的代码时出错:" + code, "，错误为：", str(e))
                 self.print_and_log("Error executing the following code:" + code, ", error is:", str(e))
+                if getattr(self.browser, "_active_frame_path", None):
+                    raise
         elif int(codeMode) == 5:
             try:
                 code = readCode(code)
@@ -881,7 +943,9 @@ class BrowserThread(Thread):
                 element = elements[index]
                 output = self.execute_code(
                     codeMode, code, max_wait_time, element, iframe=params["iframe"])
-            except:
+            except Exception:
+                if params.get("framePath"):
+                    raise
                 output = ""
                 self.print_and_log("JavaScript execution failed")
         elif codeMode == 3:
@@ -929,6 +993,26 @@ class BrowserThread(Thread):
                             self.maxViewLength, self.outputParametersRecord)
             self.OUTPUT.append(line)
 
+    def _expand_backup(self, path):
+        return replace_field_values(lowercase_tags_in_xpath(path.strip()), self.outputParameters, self)
+
+    def _locate(self, params, primary, *, many=False, backups=None, expand=None):
+        if backups is None:
+            backups = params.get("fallbackXPaths")
+        find = self.browser.find_elements if many else self.browser.find_element
+        choose = _choose_xpath if many else _one_xpath
+        return choose(primary, backups, lambda xp: find(By.XPATH, xp, iframe=params["iframe"]),
+                      expand=expand or self._expand_backup, log=self.print_and_log)
+
+    def _pointer_target(self, param, path, loop_path, index, relative, coordinate=False):
+        def expand(raw):
+            xp = self._expand_backup(raw)
+            if relative:
+                return f"({loop_path})[{index+1}]" + xp.removeprefix(".")
+            return xp
+        return self._locate(param, path, many=True, expand=expand,
+                            backups=[] if coordinate or (param["useLoop"] and not relative) else param.get("fallbackXPaths"))
+
     def switchSelect(self, param, loopValue):
         optionMode = param["optionMode"]
         optionValue = param["optionValue"]
@@ -947,8 +1031,8 @@ class BrowserThread(Thread):
         try:
             xpath = replace_field_values(
                 param["xpath"], self.outputParameters, self)
-            dropdown = Select(self.browser.find_element(
-                By.XPATH, xpath, iframe=param["iframe"]))
+            xpath, element = self._locate(param, xpath)
+            dropdown = Select(element)
             try:
                 if optionMode == 0:
                     # 获取当前选中的选项索引
@@ -965,12 +1049,16 @@ class BrowserThread(Thread):
                 elif optionMode == 3:
                     dropdown.select_by_visible_text(optionValue)
                 # self.recordLog("切换到下拉框选项|Change to drop-down box option:", xpath)
-            except:
+            except Exception:
+                if param.get("framePath"):
+                    raise
                 self.print_and_log("切换下拉框选项失败:", xpath,
                                    param["optionMode"], param["optionValue"])
                 self.print_and_log("Failed to change drop-down box option:",
                                    xpath, param["optionMode"], param["optionValue"])
-        except:
+        except Exception:
+            if param.get("framePath"):
+                raise
             self.print_and_log("找不到下拉框元素:", xpath)
             self.print_and_log("Cannot find drop-down box element:", xpath)
 
@@ -979,6 +1067,7 @@ class BrowserThread(Thread):
         loopPath = replace_field_values(loopPath, self.outputParameters, self)
         xpath = replace_field_values(
             param["xpath"], self.outputParameters, self)
+        row_index = index
         if param["useLoop"]:  # 使用循环的情况下，传入的clickPath就是实际的xpath
             if xpath == "":
                 path = loopPath
@@ -993,21 +1082,52 @@ class BrowserThread(Thread):
             path = xpath  # 不然使用元素定义的xpath
         path = replace_field_values(path, self.outputParameters, self)
         try:
-            elements = self.browser.find_elements(
-                By.XPATH, path, iframe=param["iframe"])
+            path, elements = self._pointer_target(param, path, loopPath, row_index,
+                                                   param["useLoop"] and bool(xpath))
             element = elements[index]
             try:
                 ActionChains(self.browser).move_to_element(element).perform()
                 # self.recordLog("移动到元素|Move to element:", path)
-            except:
+            except Exception:
+                if param.get("framePath"):
+                    raise
                 self.print_and_log("移动鼠标到元素失败:", xpath)
                 self.print_and_log("Failed to move mouse to element:", xpath)
-        except:
+        except Exception:
+            if param.get("framePath"):
+                raise
             self.print_and_log("找不到元素:", xpath)
             self.print_and_log("Cannot find element:", xpath)
 
     # 执行节点关键函数部分
+    def _frame_failure(self, step_id, exc):
+        if not os.environ.get("AI_RPA_V2_SANDBOX"):
+            return
+        try:
+            import native_actions
+            native_actions._capture_dom_snapshot(self.browser, step_id=step_id, op="frame",
+                                                 error=str(exc), failure=exc)
+        except Exception as capture_error:
+            self.recordLog("Frame snapshot unavailable: " + str(capture_error))
+
+    def _document(self, params, step_id=None):
+        path = params.get("framePath")
+        timeout = (params.get("v2Action") or {}).get("timeout", 5)
+        return in_document(self.browser, path, timeout=float(timeout), failure=lambda exc: self._frame_failure(step_id, exc))
+
     def executeNode(self, nodeId, loopValue="", loopPath="", index=0):
+        node = self.procedure[nodeId]
+        params = node["parameters"]
+        try:
+            with self._document(params, node.get("v2StepId")):
+                self._execute_in_document(nodeId, loopValue, loopPath, index)
+        except Exception as exc:
+            if isinstance(exc, FrameError) and nodeId != 0:
+                # Do not run the remaining actions with missing document prerequisites.
+                raise
+            self.print_and_log("Error executing node <" + node["title"] + ">, frame operation failed, error is:", exc)
+
+    def _execute_in_document(self, nodeId, loopValue="", loopPath="", index=0):
         if self.shutdown_event.is_set():
             return
         self.event.wait()
@@ -1028,8 +1148,12 @@ class BrowserThread(Thread):
                     "Waiting for element to appear:", waitElement)
                 _wait_for_element_in_document(
                     self.browser, waitElement, waitElementTime,
-                    waitElementIframeIndex)
+                    waitElementIframeIndex,
+                    node["parameters"].get("waitElementFallbackXPaths", []),
+                    self.print_and_log, self._expand_backup)
         except Exception as e:
+            if "framePath" in node["parameters"]:
+                raise
             if waitElement:
                 self.print_and_log("等待元素出现超时：", waitElement, "，将继续执行。")
                 self.print_and_log("Timeout waiting for element to appear:",
@@ -1046,7 +1170,12 @@ class BrowserThread(Thread):
                 # if not (nodeId == 1 and self.service["cloudflare"] == 1):
                 self.openPage(node["parameters"], loopValue)
             elif node["option"] == 2:  # 点击元素
-                self.clickElement(node["parameters"], loopValue, loopPath, index)
+                params = node["parameters"]
+                prepared = getattr(self, "_v2_click_target", None)
+                self._v2_click_target = None
+                if prepared and prepared[0] == node.get("v2StepId") and params.get("fallbackXPaths"):
+                    params = dict(params, prepared_target=prepared[1:])
+                self.clickElement(params, loopValue, loopPath, index)
             elif node["option"] == 3:  # 提取数据
                 # 针对提取数据操作，设置操作开始的步骤，用于不小心关闭后的恢复的增量采集
                 if self.totalSteps >= self.startSteps:
@@ -1074,6 +1203,8 @@ class BrowserThread(Thread):
                 self.judgeExecute(node, loopValue, loopPath, index)
         except Exception as e:
             if self.shutdown_event.is_set(): return
+            if "framePath" in node["parameters"] or isinstance(e, FrameError):
+                raise
             self.print_and_log("执行节点<" + node["title"] + ">时出错，将继续执行，错误为：", e)
             self.print_and_log("Error executing node <" + node["title"] + ">, will continue to execute, error is:", e)
         
@@ -1101,75 +1232,83 @@ class BrowserThread(Thread):
         executeBranchId = 0  # 要执行的BranchId
         for i in node["sequence"]:
             cnode = self.procedure[i]  # 获得条件分支
-            tType = int(cnode["parameters"]["class"])  # 获得判断条件类型
-            if tType == 0:  # 什么条件都没有
-                executeBranchId = i
-                break
-            elif tType == 1:  # 当前页面包含文本
-                try:
-                    bodyText = self.browser.find_element(
-                        By.CSS_SELECTOR, "body", iframe=cnode["parameters"]["iframe"]).text
-                    value = replace_field_values(
-                        cnode["parameters"]["value"], self.outputParameters, self)
-                    if bodyText.find(value) >= 0:
-                        executeBranchId = i
-                        break
-                except:  # 找不到元素下一个条件
-                    continue
-            elif tType == 2:  # 当前页面包含元素
-                try:
-                    xpath = replace_field_values(
-                        cnode["parameters"]["value"], self.outputParameters, self)
-                    if self.browser.find_element(By.XPATH, xpath, iframe=cnode["parameters"]["iframe"]):
-                        executeBranchId = i
-                        break
-                except:  # 找不到元素或者xpath写错了，下一个条件
-                    continue
-            elif tType == 3:  # 当前循环元素包括文本
-                try:
-                    value = replace_field_values(
-                        cnode["parameters"]["value"], self.outputParameters, self)
-                    if loopElement.text.find(value) >= 0:
-                        executeBranchId = i
-                        break
-                except:  # 找不到元素或者xpath写错了，下一个条件
-                    continue
-            elif tType == 4:  # 当前循环元素包括元素
-                try:
-                    xpath = replace_field_values(
-                        cnode["parameters"]["value"][1:], self.outputParameters, self)
-                    if loopElement.find_element(By.XPATH, xpath):
-                        executeBranchId = i
-                        break
-                except:  # 找不到元素或者xpath写错了，下一个条件
-                    continue
-            elif tType <= 8:  # JS命令返回值
-                if tType == 5:  # JS命令返回值等于
-                    output = self.execute_code(
-                        0, cnode["parameters"]["code"], cnode["parameters"]["waitTime"],
-                        iframe=cnode["parameters"]["iframe"])
-                elif tType == 6:  # System
-                    output = self.execute_code(
-                        1, cnode["parameters"]["code"], cnode["parameters"]["waitTime"],
-                        iframe=cnode["parameters"]["iframe"])
-                elif tType == 7:  # 针对当前循环项的JS命令返回值
-                    output = self.execute_code(
-                        2, cnode["parameters"]["code"], cnode["parameters"]["waitTime"], loopElement,
-                        iframe=cnode["parameters"]["iframe"])
-                elif tType == 8:  # 针对当前循环项的System命令返回值
-                    output = self.execute_code(
-                        6, cnode["parameters"]["code"], cnode["parameters"]["waitTime"], loopElement,
-                        iframe=cnode["parameters"]["iframe"])
-                try:
-                    if output.find("rue") != -1:  # 如果返回值中包含true
-                        code = 1
-                    else:
-                        code = int(output)
-                except:
-                    code = 0
-                if code > 0:
+            with self._document(cnode["parameters"], node.get("v2StepId")):
+                tType = int(cnode["parameters"]["class"])  # 获得判断条件类型
+                if tType == 0:  # 什么条件都没有
                     executeBranchId = i
                     break
+                elif tType == 1:  # 当前页面包含文本
+                    try:
+                        bodyText = self.browser.find_element(
+                            By.CSS_SELECTOR, "body", iframe=cnode["parameters"]["iframe"]).text
+                        value = replace_field_values(
+                            cnode["parameters"]["value"], self.outputParameters, self)
+                        if bodyText.find(value) >= 0:
+                            executeBranchId = i
+                            break
+                    except:  # 找不到元素下一个条件
+                        continue
+                elif tType == 2:  # 当前页面包含元素
+                    try:
+                        xpath = replace_field_values(
+                            cnode["parameters"]["value"], self.outputParameters, self)
+                        if self._locate(cnode["parameters"], xpath)[1]:
+                            executeBranchId = i
+                            break
+                    except:  # 找不到元素或者xpath写错了，下一个条件
+                        continue
+                elif tType == 3:  # 当前循环元素包括文本
+                    try:
+                        value = replace_field_values(
+                            cnode["parameters"]["value"], self.outputParameters, self)
+                        if loopElement.text.find(value) >= 0:
+                            executeBranchId = i
+                            break
+                    except:  # 找不到元素或者xpath写错了，下一个条件
+                        continue
+                elif tType == 4:  # 当前循环元素包括元素
+                    try:
+                        def relative_condition(raw):
+                            # Class 4 uses the current row. Retain EasySpider's /*//tag notation.
+                            xp = self._expand_backup(raw)
+                            if xp.startswith("/*//"):
+                                return xp[1:]
+                            return "." + xp if xp.startswith("/") else xp
+                        xpath = relative_condition(cnode["parameters"]["value"])
+                        if _one_xpath(xpath, cnode["parameters"].get("fallbackXPaths"),
+                                      lambda xp: loopElement.find_element(By.XPATH, xp),
+                                      expand=relative_condition, log=self.print_and_log)[1]:
+                            executeBranchId = i
+                            break
+                    except:  # 找不到元素或者xpath写错了，下一个条件
+                        continue
+                elif tType <= 8:  # JS命令返回值
+                    if tType == 5:  # JS命令返回值等于
+                        output = self.execute_code(
+                            0, cnode["parameters"]["code"], cnode["parameters"]["waitTime"],
+                            iframe=cnode["parameters"]["iframe"])
+                    elif tType == 6:  # System
+                        output = self.execute_code(
+                            1, cnode["parameters"]["code"], cnode["parameters"]["waitTime"],
+                            iframe=cnode["parameters"]["iframe"])
+                    elif tType == 7:  # 针对当前循环项的JS命令返回值
+                        output = self.execute_code(
+                            2, cnode["parameters"]["code"], cnode["parameters"]["waitTime"], loopElement,
+                            iframe=cnode["parameters"]["iframe"])
+                    elif tType == 8:  # 针对当前循环项的System命令返回值
+                        output = self.execute_code(
+                            6, cnode["parameters"]["code"], cnode["parameters"]["waitTime"], loopElement,
+                            iframe=cnode["parameters"]["iframe"])
+                    try:
+                        if output.find("rue") != -1:  # 如果返回值中包含true
+                            code = 1
+                        else:
+                            code = int(output)
+                    except:
+                        code = 0
+                    if code > 0:
+                        executeBranchId = i
+                        break
         if executeBranchId != 0:
             self.executeNode(executeBranchId, loopElement, clickPath, index)
         else:
@@ -1264,18 +1403,29 @@ class BrowserThread(Thread):
             tree = html.fromstring(self.browser.page_source)
             if int(node["parameters"]["loopType"]) == 1: # 不固定元素列表
                 baseXPath = replace_field_values(node["parameters"]["baseXPath"], self.outputParameters, self)
-                rows = tree.xpath(baseXPath)
+                baseXPath, rows = _choose_xpath(baseXPath, node["parameters"].get("fallbackXPaths"),
+                                                tree.xpath, expand=self._expand_backup, log=self.print_and_log)
             elif int(node["parameters"]["loopType"]) == 2: # 固定元素列表
                 rows = []
-                for path in node["parameters"]["baseXPath"].split("\n"):
+                for pos, path in enumerate(node["parameters"]["baseXPath"].split("\n")):
                     baseXPath = replace_field_values(path, self.outputParameters, self)
-                    rows.extend(tree.xpath(baseXPath))
+                    _, matches = _choose_xpath(baseXPath, _fixed_fallbacks(node["parameters"], pos),
+                                               tree.xpath, expand=self._expand_backup, log=self.print_and_log)
+                    rows.extend(matches)
                 
             for row in rows:
                 if node["parameters"]["clear"] == 1:
                     self.clearOutputParameters()
                 for param in node["parameters"]["quickParams"]:
                     xpath = replace_field_values(param["xpath"], self.outputParameters, self)
+                    if param.get("fallbackXPaths"):
+                        def scoped(raw):
+                            xp = self._expand_backup(raw)
+                            return "." + xp.removeprefix(".") if param["relative"] else xp
+                        primary = replace_field_values(param["locator"], self.outputParameters, self)
+                        selected, _ = _choose_xpath(primary, param["fallbackXPaths"], row.xpath,
+                                                    expand=scoped, log=self.print_and_log)
+                        xpath = "(" + selected + ")" + param["suffix"]
                     content = row.xpath(xpath)
                     try:
                         content = ' '.join(result.strip()
@@ -1309,7 +1459,8 @@ class BrowserThread(Thread):
                         # newBodyText = self.browser.find_element(By.XPATH, node["parameters"]["exitElement"], iframe=node["parameters"]["iframe"]).text
                         # 用find_elements获取所有匹配到的文本
                         try:
-                            exitElements = self.browser.find_elements(By.XPATH, node["parameters"]["exitElement"], iframe=node["parameters"]["iframe"])
+                            _, exitElements = self._locate(node["parameters"], node["parameters"]["exitElement"],
+                                                           many=True, backups=node["parameters"].get("exitElementFallbackXPaths", []))
                             newBodyText = ""
                             for exitElement in exitElements:
                                 newBodyText += exitElement.text
@@ -1344,8 +1495,7 @@ class BrowserThread(Thread):
                     xpath = replace_field_values(
                         node["parameters"]["xpath"], self.outputParameters, self)
                     # self.recordLog("循环元素|Loop element:", xpath)
-                    element = self.browser.find_element(
-                        By.XPATH, xpath, iframe=node["parameters"]["iframe"])
+                    xpath, element = self._locate(node["parameters"], xpath)
                     for i in node["sequence"]:  # 挨个执行操作
                         self.executeNode(
                             i, element, xpath, 0)
@@ -1395,10 +1545,19 @@ class BrowserThread(Thread):
             try:
                 xpath = replace_field_values(
                     node["parameters"]["xpath"], self.outputParameters, self)
-                elements = self.browser.find_elements(By.XPATH,
-                                                      xpath, iframe=node["parameters"]["iframe"])
+                # XPath loops may themselves be relative to an outer row. Use the
+                # concrete locator selected there, including its fallback and index.
+                def scoped(xp):
+                    if loopPath and (xp == "." or xp.startswith("./")):
+                        return f"({loopPath})[{index+1}]" + xp[1:]
+                    return xp
+                xpath, elements = self._locate(node["parameters"], scoped(xpath), many=True,
+                                               expand=lambda raw: scoped(self._expand_backup(raw)))
                 # self.recordLog("循环元素|Loop element:", xpath)
                 if len(elements) == 0:
+                    if node["parameters"].get("framePath"):
+                        self._frame_failure(node.get("v2StepId"), FrameError(
+                            "ELEMENT_NOT_FOUND", len(node["parameters"]["framePath"]), xpath))
                     self.print_and_log("Loop element not found: ",
                                        xpath)
                     self.print_and_log("找不到循环元素：", xpath)
@@ -1419,6 +1578,8 @@ class BrowserThread(Thread):
                         self.print_and_log("元素已失效，重新获取元素|Element has expired, reacquiring element")
                         elements = self.browser.find_elements(By.XPATH,
                                                               xpath, iframe=node["parameters"]["iframe"])
+                        if index >= len(elements):
+                            raise FrameError("ELEMENT_NOT_FOUND", 0, "loop row missing after refresh")
                         element = elements[index]
                     for i in node["sequence"]:  # 挨个顺序执行循环里所有的操作
                         self.executeNode(i, element,
@@ -1462,8 +1623,8 @@ class BrowserThread(Thread):
                 try:
                     path = replace_field_values(
                         path, self.outputParameters, self)
-                    element = self.browser.find_element(
-                        By.XPATH, path, iframe=node["parameters"]["iframe"])
+                    path, element = self._locate(node["parameters"], path,
+                                                 backups=_fixed_fallbacks(node["parameters"], index))
                     # self.recordLog("循环元素|Loop element:", path)
                     for i in node["sequence"]:  # 挨个执行操作
                         self.executeNode(i, element, path, 0)
@@ -1639,10 +1800,13 @@ class BrowserThread(Thread):
         except TimeoutException:
             self.print_and_log(
                 'Time out after set seconds when loading page: ' + url)
-            try:
-                self.browser.execute_script('window.stop()')
-            except:
-                pass
+            # window.stop() also cancels pending child navigations. A frame task
+            # must let those finish and enforce its own per-document timeout.
+            if not self.has_frame_paths:
+                try:
+                    self.browser.execute_script('window.stop()')
+                except Exception:
+                    pass
         except Exception as e:
             self.print_and_log("Failed to load page: " + url + " (" + repr(e) + ")")
         try:
@@ -1669,8 +1833,7 @@ class BrowserThread(Thread):
         try:
             xpath = replace_field_values(
                 param["xpath"], self.outputParameters, self)
-            textbox = self.browser.find_element(
-                By.XPATH, xpath, iframe=param["iframe"])
+            xpath, textbox = self._locate(param, xpath)
             #     textbox.send_keys(Keys.CONTROL, 'a')
             #     textbox.send_keys(Keys.BACKSPACE)
             self.execute_code(
@@ -1711,7 +1874,9 @@ class BrowserThread(Thread):
                            replaced_text + " to " + xpath)
             self.execute_code(
                 2, param["afterJS"], param["afterJSWaitTime"], textbox, iframe=param["iframe"])  # 执行后置js
-        except:
+        except Exception:
+            if param.get("framePath"):
+                raise
             self.print_and_log("Cannot find input box element:" +
                                xpath + ", please try to set the wait time before executing this operation")
             self.print_and_log("找不到输入框元素:" + xpath + "，请尝试在执行此操作前设置等待时间")
@@ -1728,6 +1893,9 @@ class BrowserThread(Thread):
         self.browser.set_page_load_timeout(maxWaitTime)  # 加载页面最大超时时间
         self.browser.set_script_timeout(maxWaitTime)
         # 点击前对该元素执行一段JavaScript代码
+        row_index = index
+        path = xpath = param["xpath"]
+        missing_target = False
         try:
             # element = self.browser.find_element(
             #     By.XPATH, path, iframe=param["iframe"])
@@ -1752,9 +1920,12 @@ class BrowserThread(Thread):
                 path = xpath  # 不然使用元素定义的xpath
                 # element = self.browser.find_element(
                 #     By.XPATH, path, iframe=param["iframe"])
-            elements = self.browser.find_elements(
-                By.XPATH, path, iframe=param["iframe"])
-            element = elements[index]
+            if "prepared_target" in param:
+                path, element = param["prepared_target"]
+            else:
+                path, elements = self._pointer_target(param, path, clickPath, row_index,
+                                                       param["useLoop"] and bool(xpath), "point(" in xpath)
+                element = elements[index]
             if param["beforeJS"] != "":
                 self.execute_code(2, param["beforeJS"],
                                   param["beforeJSWaitTime"], element, iframe=param["iframe"])
@@ -1762,6 +1933,10 @@ class BrowserThread(Thread):
             self.print_and_log("Cannot find element:" +
                                path + ", please try to set the wait time before executing this operation")
             self.print_and_log("找不到要点击的元素:" + path + "，请尝试在执行此操作前设置等待时间")
+            if param.get("framePath"):
+                raise FrameError("ELEMENT_NOT_FOUND", len(param["framePath"]), path)
+            if param.get("fallbackXPaths"):
+                missing_target = True
         tempHandleNum = len(self.browser.window_handles)  # 记录之前的窗口位置
         try:
             click_way = int(param["clickWay"])
@@ -1772,6 +1947,8 @@ class BrowserThread(Thread):
         except:
             newTab = 0
         try:
+            if missing_target:
+                raise NoSuchElementException(f"Element not found: xpath={path}")
             if xpath.find("point(") >= 0:  # 如果xpath中包含point()，说明是相对坐标的点击
                 point = xpath.split("point(")[1].split(")")[0].split(",")
                 x = int(point[0])
@@ -1796,6 +1973,8 @@ class BrowserThread(Thread):
                     else:
                         actions.click(element).perform()
                 except Exception as e:
+                    if param.get("fallbackXPaths") or param.get("framePath"):
+                        raise  # The first click may already have reached the site.
                     self.browser.execute_script("arguments[0].scrollIntoView();", element)
                     try:
                         actions = ActionChains(self.browser)  # 实例化一个action对象
@@ -1807,14 +1986,19 @@ class BrowserThread(Thread):
                             '`, document, null, XPathResult.ANY_TYPE, null);for(let i=0;i<arguments[0];i++){result.iterateNext();} result.iterateNext().click();'
                         self.browser.execute_script(script, str(index))  # 用js的点击方法
             elif click_way == 1:  # 用js的点击方法
-                script = 'var result = document.evaluate(`' + path + \
-                         '`, document, null, XPathResult.ANY_TYPE, null);for(let i=0;i<arguments[0];i++){result.iterateNext();} result.iterateNext().click();'
-                self.browser.execute_script(script, str(index))  # 用js的点击方法
+                if param.get("fallbackXPaths"):
+                    self.browser.execute_script("arguments[0].click();", element)
+                else:
+                    script = 'var result = document.evaluate(`' + path + \
+                             '`, document, null, XPathResult.ANY_TYPE, null);for(let i=0;i<arguments[0];i++){result.iterateNext();} result.iterateNext().click();'
+                    self.browser.execute_script(script, str(index))  # 用js的点击方法
             elif click_way == 2: # 双击
                 try:
                     actions = ActionChains(self.browser)  # 实例化一个action对象
                     actions.double_click(element).perform()
                 except Exception as e:
+                    if param.get("fallbackXPaths") or param.get("framePath"):
+                        raise
                     self.browser.execute_script("arguments[0].scrollIntoView();", element)
                     try:
                         actions = ActionChains(self.browser)  # 实例化一个action对象
@@ -1827,6 +2011,8 @@ class BrowserThread(Thread):
                         self.browser.execute_script(script, str(index))  # 用js的点击方法
             self.recordLog("点击元素|Click element: " + path)
         except TimeoutException:
+            if param.get("framePath"):
+                raise
             self.print_and_log(
                 'Time out after set seconds when loading clicked page')
             try:
@@ -1834,6 +2020,8 @@ class BrowserThread(Thread):
             except:
                 pass
         except Exception as e:
+            if param.get("framePath"):
+                raise
             self.print_and_log(
                 "点击元素失败:" + path, "，请尝试将点击类型改为JavaScript点击后重试。")
             self.print_and_log("Failed to click element:" + path,
@@ -1857,7 +2045,7 @@ class BrowserThread(Thread):
 
         # 点击后对该元素执行一段JavaScript代码
         try:
-            if param["afterJS"] != "":
+            if not missing_target and param["afterJS"] != "":
                 element = self.browser.find_element(
                     By.XPATH, path, iframe=param["iframe"])
                 self.execute_code(2, param["afterJS"],
@@ -1990,9 +2178,9 @@ class BrowserThread(Thread):
             bg_url = bg_url.replace('url("', '').replace('")', '')
             content = bg_url
         elif p["contentType"] == 5:
-            content = self.browser.current_url
+            content = self.browser.execute_script("return location.href") if p.get("framePath") else self.browser.current_url
         elif p["contentType"] == 6:
-            content = self.browser.title
+            content = self.browser.execute_script("return document.title") if p.get("framePath") else self.browser.title
         elif p["contentType"] == 7:
             # 获取整个网页的高度和宽度
             size = self.browser.get_window_size()
@@ -2155,7 +2343,21 @@ class BrowserThread(Thread):
                     elif p["contentType"] == 0:
                         content_type = "//text()"
                     xpath = relativeXPath + content_type
-                    if p["relative"]:
+                    if p.get("fallbackXPaths"):
+                        def scoped(raw):
+                            xp = self._expand_backup(raw)
+                            return xp.removeprefix(".") if p["relative"] else xp
+
+                        def field_path(xp):
+                            if p["relative"]:
+                                return f"({parentPath})[{index+1}]" + xp.removeprefix(".")
+                            return xp
+
+                        relativeXPath, _ = _choose_xpath(
+                            relativeXPath, p["fallbackXPaths"], lambda xp: pageHTML.xpath(field_path(xp)),
+                            expand=scoped, log=self.print_and_log)
+                        content = pageHTML.xpath("(" + field_path(relativeXPath) + ")" + content_type)
+                    elif p["relative"]:
                         # if relativeXPath == "":
                         #     content = [loopElementHTML]
                         # else:
@@ -2220,105 +2422,101 @@ class BrowserThread(Thread):
         # 对于不能优化的操作，使用Playwright执行
         for p in param["params"]:
             if not p["optimizable"]:
-                content = ""
-                relativeXPath = replace_field_values(
-                    p["relativeXPath"], self.outputParameters, self)
-                if not (p["contentType"] == 5 or p["contentType"] == 6):  # 如果不是页面标题或URL，去找元素
-                    try:
-                        # relativeXPath = relativeXPath.lower()
-                        # relativeXPath = lowercase_tags_in_xpath(relativeXPath)
-                        if p["relative"]:  # 是否相对xpath
-                            if relativeXPath == "":  # 相对xpath有时候就是元素本身，不需要二次查找
-                                element = loopElement
-                            else:
-                                # 如果字串里有//即子孙查找，则不动语句
-                                if relativeXPath.find("//") >= 0:
-                                    # full_path = "(" + parentPath + \
-                                    #     relativeXPath + ")" + \
-                                    #     "[" + str(index + 1) + "]"
-                                    full_path = "(" + parentPath + ")" + \
-                                                "[" + str(index + 1) + "]" + \
-                                                relativeXPath
-                                    element = self.browser.find_element(
-                                        By.XPATH, full_path, iframe=p["iframe"])
+                with self._document(p, param.get("frameStepId")):
+                    content = ""
+                    relativeXPath = replace_field_values(
+                        p["relativeXPath"], self.outputParameters, self)
+                    if not (p["contentType"] == 5 or p["contentType"] == 6):  # 如果不是页面标题或URL，去找元素
+                        try:
+                            def locate_field(xp):
+                                if not p["relative"]:
+                                    return self.browser.find_element(By.XPATH, xp, iframe=p["iframe"])
+                                if not xp or xp == ".":
+                                    return loopElement
+                                if "//" in xp:
+                                    full_path = f"({parentPath})[{index+1}]" + xp
+                                    return self.browser.find_element(By.XPATH, full_path, iframe=p["iframe"])
+                                return loopElement.find_element(By.XPATH, xp[1:])
+
+                            relativeXPath, element = _one_xpath(
+                                relativeXPath, p.get("fallbackXPaths"), locate_field,
+                                expand=lambda raw: self._expand_backup(raw).removeprefix(".") if p["relative"]
+                                else self._expand_backup(raw), log=self.print_and_log)
+                        except (
+                        NoSuchElementException, InvalidSelectorException, StaleElementReferenceException) as e:  # 找不到元素的时候，使用默认值
+                            # self.print_and_log(p)
+                            try:
+                                content = p["default"]
+                            except Exception as e:
+                                content = ""
+                            self.outputParameters[p["name"]] = content
+                            if p.get("framePath") and not content:
+                                self._frame_failure(param.get("frameStepId"), FrameError(
+                                    "ELEMENT_NOT_FOUND", len(p["framePath"]), relativeXPath))
+                            try:
+                                if not self.dataNotFoundKeys[p["name"]]:
+                                    self.print_and_log(
+                                        'Element %s not found with parameter name %s when extracting data, use default, this error will only show once' % (
+                                            relativeXPath, p["name"]))
+                                    self.print_and_log(
+                                        "提取数据操作时，字段名 %s 对应XPath %s 未找到，使用默认值，本字段将不再重复报错" % (
+                                            p["name"], relativeXPath))
+                                    self.dataNotFoundKeys[p["name"]] = True
+                            except:
+                                pass
+                            continue
+                        except TimeoutException:  # 超时的时候设置超时值
+                            self.print_and_log(
+                                'Time out after set seconds when getting data')
+                            try:
+                                self.browser.execute_script('window.stop()')
+                            except:
+                                pass
+                            if p["relative"]:  # 是否相对xpath
+                                if relativeXPath == "":  # 相对xpath有时候就是元素本身，不需要二次查找
+                                    element = loopElement
                                 else:
                                     element = loopElement.find_element(By.XPATH,
                                                                        relativeXPath[1:])
-                        else:
-                            element = self.browser.find_element(
-                                By.XPATH, relativeXPath, iframe=p["iframe"])
-                    except (
-                    NoSuchElementException, InvalidSelectorException, StaleElementReferenceException) as e:  # 找不到元素的时候，使用默认值
-                        # self.print_and_log(p)
-                        try:
-                            content = p["default"]
-                        except Exception as e:
-                            content = ""
-                        self.outputParameters[p["name"]] = content
-                        try:
-                            if not self.dataNotFoundKeys[p["name"]]:
-                                self.print_and_log(
-                                    'Element %s not found with parameter name %s when extracting data, use default, this error will only show once' % (
-                                        relativeXPath, p["name"]))
-                                self.print_and_log(
-                                    "提取数据操作时，字段名 %s 对应XPath %s 未找到，使用默认值，本字段将不再重复报错" % (
-                                        p["name"], relativeXPath))
-                                self.dataNotFoundKeys[p["name"]] = True
-                        except:
-                            pass
-                        continue
-                    except TimeoutException:  # 超时的时候设置超时值
-                        self.print_and_log(
-                            'Time out after set seconds when getting data')
-                        try:
-                            self.browser.execute_script('window.stop()')
-                        except:
-                            pass
-                        if p["relative"]:  # 是否相对xpath
-                            if relativeXPath == "":  # 相对xpath有时候就是元素本身，不需要二次查找
-                                element = loopElement
                             else:
-                                element = loopElement.find_element(By.XPATH,
-                                                                   relativeXPath[1:])
-                        else:
-                            element = self.browser.find_element(
-                                By.XPATH, relativeXPath, iframe=p["iframe"])
-                        # rt.end()
-                else:
-                    element = self.browser.find_element(
-                        By.XPATH, "//body", iframe=p["iframe"])
-                try:
-                    self.execute_code(
-                        2, p["beforeJS"], p["beforeJSWaitTime"], element, iframe=p["iframe"])  # 执行前置js
-                    content = self.get_content(p, element)
-                except StaleElementReferenceException:  # 发生找不到元素的异常后，等待几秒重新查找
-                    self.recordLog(
-                        'StaleElementReferenceException: ' + relativeXPath)
-                    time.sleep(3)
+                                element = self.browser.find_element(
+                                    By.XPATH, relativeXPath, iframe=p["iframe"])
+                            # rt.end()
+                    else:
+                        element = self.browser.find_element(
+                            By.XPATH, "//body", iframe=p["iframe"])
                     try:
-                        if p["relative"]:  # 是否相对xpath
-                            if relativeXPath == "":  # 相对xpath有时候就是元素本身，不需要二次查找
-                                element = loopElement
-                                self.recordLog(
-                                    'StaleElementReferenceException: loopElement')
-                            else:
-                                element = loopElement.find_element(By.XPATH,
-                                                                   relativeXPath[1:])
-                                self.recordLog(
-                                    'StaleElementReferenceException: loopElement+relativeXPath')
-                        else:
-                            element = self.browser.find_element(
-                                By.XPATH, relativeXPath, iframe=p["iframe"])
-                            self.recordLog(
-                                'StaleElementReferenceException: relativeXPath')
+                        self.execute_code(
+                            2, p["beforeJS"], p["beforeJSWaitTime"], element, iframe=p["iframe"])  # 执行前置js
                         content = self.get_content(p, element)
-                    except StaleElementReferenceException:
+                    except StaleElementReferenceException:  # 发生找不到元素的异常后，等待几秒重新查找
                         self.recordLog(
                             'StaleElementReferenceException: ' + relativeXPath)
-                        continue  # 再出现类似问题直接跳过
-                self.outputParameters[p["name"]] = content
-                self.execute_code(
-                    2, p["afterJS"], p["afterJSWaitTime"], element, iframe=p["iframe"])  # 执行后置JS
+                        time.sleep(3)
+                        try:
+                            if p["relative"]:  # 是否相对xpath
+                                if relativeXPath == "":  # 相对xpath有时候就是元素本身，不需要二次查找
+                                    element = loopElement
+                                    self.recordLog(
+                                        'StaleElementReferenceException: loopElement')
+                                else:
+                                    element = loopElement.find_element(By.XPATH,
+                                                                       relativeXPath[1:])
+                                    self.recordLog(
+                                        'StaleElementReferenceException: loopElement+relativeXPath')
+                            else:
+                                element = self.browser.find_element(
+                                    By.XPATH, relativeXPath, iframe=p["iframe"])
+                                self.recordLog(
+                                    'StaleElementReferenceException: relativeXPath')
+                            content = self.get_content(p, element)
+                        except StaleElementReferenceException:
+                            self.recordLog(
+                                'StaleElementReferenceException: ' + relativeXPath)
+                            continue  # 再出现类似问题直接跳过
+                    self.outputParameters[p["name"]] = content
+                    self.execute_code(
+                        2, p["afterJS"], p["afterJSWaitTime"], element, iframe=p["iframe"])  # 执行后置JS
         if param["recordASField"] > 0 and param["newLine"]:
             line = new_line(self.outputParameters,
                             self.maxViewLength, self.outputParametersRecord)

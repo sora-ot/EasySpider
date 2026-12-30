@@ -4,10 +4,14 @@ from playwright_driver import PlaywrightChrome, WebDriverException, By
 
 class MyChrome(PlaywrightChrome):
     def find_element(self, by=By.ID, value=None, iframe=False):
+        if getattr(self, "_active_frame_path", None) is not None:
+            return self.find_element_in_current_frame(by, value)
         self.switch_to.default_content()
         return super().find_element(by, value, iframe)
 
     def find_elements(self, by=By.ID, value=None, iframe=False):
+        if getattr(self, "_active_frame_path", None) is not None:
+            return self.find_elements_in_current_frame(by, value)
         self.switch_to.default_content()
         return super().find_elements(by, value, iframe)
 

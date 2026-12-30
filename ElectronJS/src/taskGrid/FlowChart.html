@@ -10,6 +10,7 @@
     <script src="vue.js"></script>
     <link rel="stylesheet" href="bootstrap/css/bootstrap.css"></link>
     <link rel="stylesheet" href="FlowChart.css"></link>
+    <link rel="stylesheet" href="xpath-locator.css">
     <title>Workflow Manager</title>
 
 </head>
@@ -92,6 +93,12 @@
                     <label>Tip: Hover over the smiley face to view hints, <b>double-click</b> on an action in the flowchart to <b>trial run</b> (can only run when the webpage is fully loaded), <b>right-click</b> on an action to see more options.</label>
                     <label>Option Name:</label>
                     <input spellcheck=false onkeydown="inputDelete(event)" class="form-control" v-model='list.nl[index.nowNodeIndex]["title"]'></input>
+                    <div class="node-explanation">
+                        <label>Node purpose:</label>
+                        <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="3"
+                                  v-model='list.nl[index.nowNodeIndex]["description"]'></textarea>
+                        <small>This explanation is saved with the task and can be adjusted for the current business flow.</small>
+                    </div>
                 </div>
                 <!-- 下面是10种不同类型操作选项的不同的配置页面 -->
                 <div class="elements" v-if="nodeType==1">
@@ -146,6 +153,7 @@
                     <div>
                         <label>XPath (Or use "point(10,10)" to represent clicking on the web page at coordinate position (10, 10), suitable for the situation when need to click on a blank area to leave popup dialog): <span style="font-size: 30px!important;" title="Relative XPATH writing: start with /, e.g. the loop item XPATH is /html/body/div[1], your input is /*[@id='tab-customer'], then the final addressed xpath is: /html/body/div[1]/*[@id='tab-customer']">☺</span></label>
                         <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="2" v-model='xpath'></textarea>
+                    <xpath-fallbacks :owner="nowNode.parameters" @primary="xpath=$event" v-if="!String(xpath).includes('point(')"></xpath-fallbacks>
                         <p><button type="button" data-toggle="modal" data-target="#myModal_XPath" @click="changeXPaths(nowNode['parameters']['allXPaths'])" class="btn btn-primary" style="margin-top: 10px">Click here to view other equivalent XPath expressions</button></p>
                         <label>The final XPath of this element when the task is running:</label>
                         <textarea v-model="getFinalXPath(nowNode['parameters']['xpath'], useLoop)" spellcheck="false" onkeydown="inputDelete(event)" class="form-control" rows="2" readonly style="background:ghostwhite"></textarea>
@@ -241,6 +249,7 @@
                         <p v-if='!params.parameters[paraIndex]["relative"]'><input spellcheck=false onkeydown="inputDelete(event)" type="checkbox" v-model='params.parameters[paraIndex]["iframe"]'></input>Element is inside iframe</p>
                         <p>XPATH (Field["FieldName"] and eval("your code") can be used in any XPATHS): <span style="font-size: 30px!important;" title="Relative XPATH writing: start with /, e.g. the loop item XPATH is /html/body/div[1], your input is /*[@id='tab-customer'], then the final addressed xpath is: /html/body/div[1]/*[@id='tab-customer']">☺</span></p>
                         <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="2" v-model='params.parameters[paraIndex]["relativeXPath"]' placeholder="If you want to write the XPath relative to the current element in the loop, you can write as *../div[1] which matches the first div child element of the parent of the current element in the loop."></textarea>
+                    <xpath-fallbacks :owner="params.parameters[paraIndex]" field="relativeXPath"></xpath-fallbacks>
                         <p><button type="button" data-toggle="modal" data-target="#myModal_XPath" @click="changeXPaths(params.parameters[paraIndex]['allXPaths'])" class="btn btn-primary" style="margin-top: 10px">Click here to view other equivalent XPath expressions</button></p>
                         <label>Final XPath of this field when the task is running:</label>
                         <textarea spellcheck="false" onkeydown="inputDelete(event)" class="form-control" rows="2" readonly style="background:ghostwhite">{{getFinalXPath(params.parameters[paraIndex]['relativeXPath'], params.parameters[paraIndex]['relative'])}}</textarea>
@@ -367,6 +376,7 @@
 
                     <label>XPath: <span style="font-size: 30px!important;" title="Relative XPATH writing: start with /, e.g. the loop item XPATH is /html/body/div[1], your input is /*[@id='tab-customer'], then the final addressed xpath is: /html/body/div[1]/*[@id='tab-customer']">☺</span></label>
                     <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="2" v-model='nowNode["parameters"]["xpath"]'></textarea>
+                    <xpath-fallbacks :owner="nowNode.parameters"></xpath-fallbacks>
                     <p><button type="button" data-toggle="modal" data-target="#myModal_XPath" @click="changeXPaths(nowNode.parameters['allXPaths'])" class="btn btn-primary" style="margin-top: 10px">Click here to view other equivalent XPath expressions</button></p>
                     <p style="margin-top: 10px">
                         <a class="btn btn-primary" data-toggle="collapse" href="#inputAdvanced" role="button" aria-expanded="false" aria-controls="collapseExample">
@@ -515,6 +525,7 @@ Please note that this feature does not support assigning values to variables. In
                     </div>
                     <label>XPath: </label>
                     <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="2" v-model='nowNode["parameters"]["xpath"]'></textarea>
+                    <xpath-fallbacks :owner="nowNode.parameters"></xpath-fallbacks>
                     <p><button type="button" data-toggle="modal" data-target="#myModal_XPath" @click="changeXPaths(nowNode['parameters']['allXPaths'])" class="btn btn-primary" style="margin-top: 10px">Click here to view other equivalent XPath expressions</button></p>
                     <div v-if="!useLoop">
                     <p>Option switch Mode</p>
@@ -538,6 +549,7 @@ Please note that this feature does not support assigning values to variables. In
                     <div>
                         <label>XPath: </label>
                         <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="2" v-model='nowNode["parameters"]["xpath"]'></textarea>
+                    <xpath-fallbacks :owner="nowNode.parameters" @primary="xpath=$event"></xpath-fallbacks>
                         <p><button type="button" data-toggle="modal" data-target="#myModal_XPath" @click="changeXPaths(nowNode['parameters']['allXPaths'])" class="btn btn-primary" style="margin-top: 10px">Click here to view other equivalent XPath expressions</button></p>
                         <label>The final XPath of this element when the task is running:</label>
                         <textarea v-model="getFinalXPath(nowNode['parameters']['xpath'], useLoop)" spellcheck="false" onkeydown="inputDelete(event)" class="form-control" rows="2" readonly style="background:ghostwhite"></textarea>
@@ -563,11 +575,13 @@ Please note that this feature does not support assigning values to variables. In
                     <div v-if='parseInt(loopType) < 2'>
                         <label>XPath: <span style="font-size: 30px!important;" title="Relative XPATH writing: start with /, e.g. the loop item XPATH is /html/body/div[1], your input is /*[@id='tab-customer'], then the final addressed xpath is: /html/body/div[1]/*[@id='tab-customer']">☺</span></label>
                         <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="2" v-model='nowNode["parameters"]["xpath"]' placeholder="You cannot use expressions like @href or text() within loops in XPath. You can only locate elements, but cannot fetch attribute values. Declaratives like @href and text() are only supported in data extraction operations. Moreover, it is not recommended to use them. Instead, it's suggested choosing the node type and type of the content to collect directly within data extraction operations."></textarea>
+                    <xpath-fallbacks :owner="nowNode.parameters"></xpath-fallbacks>
                         <p><button type="button" data-toggle="modal" data-target="#myModal_XPath" @click="changeXPaths(nowNode.parameters['allXPaths'])" class="btn btn-primary" style="margin-top: 10px">(Testing feature) Click here to view other possible XPath expressions</button></p>
                     </div>
                     <div v-if='parseInt(loopType) == 2'>
                         <label>XPath List:</label>
-                        <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="3" v-model='nowNode["parameters"]["pathList"]'></textarea>
+                        <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" rows="3" :value="nowNode.parameters.pathList" @input="updatePathList($event.target.value)"></textarea>
+                    <xpath-fallbacks v-for="(path, i) in (nowNode.parameters.pathList || '').split('\n')" :key="i" :row="i" :owner="nowNode.parameters" field="pathList"></xpath-fallbacks>
                     </div>
                     <div v-else-if='parseInt(loopType) < 5'>
                         <label>Content List (Use Field["FieldName"] to input the lastest value of a field):</label>
@@ -593,6 +607,7 @@ If the expression returns a value greater than 0 or evaluates to True, the loop 
                         <input spellcheck=false onkeydown="inputDelete(event)" required class="form-control" type="number" v-model.number='nowNode["parameters"]["exitCount"]'></input>
                         <label>Exit the loop when the content of the following elements on the page does not change (effective when the count is 0. If it is a multi-layer nested iframe, it is recommended to write an XPath for an element that only exists within the iframe page you want to extract, such as /html/body/div[@class='LeftSide_menu']):</label>
                         <input spellcheck=false onkeydown="inputDelete(event)" required class="form-control" type="text" v-model='nowNode["parameters"]["exitElement"]'></input>
+                    <xpath-fallbacks :owner="nowNode.parameters" field="exitElement"></xpath-fallbacks>
                     </div>
 
                     <div id="breakAdvanced" v-if='nowNode["parameters"]["loopType"] < 5'>
@@ -660,6 +675,7 @@ If the expression returns a value greater than 0 or evaluates to True, the loop 
                     <div v-if='TClass > 0 && TClass < 5'>
                         <label>Text/Element XPath to Include: <span style="font-size: 30px!important;" title="Relative XPath syntax: starts with /, e.g., if the XPath of the loop item is /html/body/div[1], and you input /*[@id='tab-customer'], the final XPath will be: /html/body/div[1]/*[@id='tab-customer']">☺</span></label>
                         <textarea spellcheck=false onkeydown="inputDelete(event)" required placeholder="If the current loop contains elements, input the xpath of the relative element (such as '/div[2]/div[1]/img', if written in relative path, it should be written as '/*//img', which means checking whether there exists an 'img' tag among all the descendant elements of the current loop item.)." class="form-control" rows="3" v-model='nowNode["parameters"]["value"]'></textarea>
+                    <xpath-fallbacks v-if="TClass==2 || TClass==4" :owner="nowNode.parameters" field="value"></xpath-fallbacks>
                     </div>
                     <div v-else-if='TClass > 0 && TClass < 7 || TClass == 8'>
                         <label>Code/Script Content: </label>
@@ -686,6 +702,7 @@ If the expression returns a value greater than 0 or evaluates to True, the opera
                     <label>Wait for the following elements to appear <b>before</b> executing:</label>
                     <textarea spellcheck=false onkeydown="inputDelete(event)" class="form-control" style="min-height: 30px" v-model='list.nl[index.nowNodeIndex]["parameters"]["waitElement"]'
                               placeholder="Enter the XPath of the element to wait for, leave blank to skip waiting"></textarea>
+                    <xpath-fallbacks :owner="list.nl[index.nowNodeIndex].parameters" field="waitElement"></xpath-fallbacks>
                     <label style="margin-top:5px">In which iframe is the element located? Set to 0 if the element is not inside an iframe:</label>
                     <input spellcheck=false onkeydown="inputDelete(event)" class="form-control" v-model.number="list.nl[index.nowNodeIndex]['parameters']['waitElementIframeIndex']" type="number" required></input>
                     <label style="margin-top:5px">Maximum waiting time for element appearance (in seconds):</label>
@@ -795,6 +812,7 @@ If the expression returns a value greater than 0 or evaluates to True, the opera
 
 </body>
 
+<script src="xpath-locator.js"></script>
 <script src="FlowChart.js"></script>
 <script src="global.js"></script>
 <script src="logic.js"></script>

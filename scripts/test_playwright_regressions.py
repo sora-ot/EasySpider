@@ -26,12 +26,13 @@ EXECUTOR = Path(__file__).resolve().parents[1] / 'ExecuteStage/easyspider_execut
 
 
 def load_wait_helper():
+    from lxml import etree
     tree = ast.parse(EXECUTOR.read_text(encoding='utf-8'), filename=str(EXECUTOR))
-    definition = next(node for node in tree.body
-                      if isinstance(node, ast.FunctionDef)
-                      and node.name == '_wait_for_element_in_document')
-    namespace = {'By': By, 'WebDriverWait': WebDriverWait}
-    exec(compile(ast.Module(body=[definition], type_ignores=[]),
+    names = {'_choose_xpath', '_one_xpath', '_wait_for_element_in_document'}
+    definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = {'By': By, 'WebDriverWait': WebDriverWait, 'etree': etree,
+                 'NoSuchElementException': NoSuchElementException}
+    exec(compile(ast.Module(body=definitions, type_ignores=[]),
                  str(EXECUTOR), 'exec'), namespace)
     return namespace['_wait_for_element_in_document']
 
@@ -160,6 +161,13 @@ class PlaywrightRegressionTests(unittest.TestCase):
         start = time.monotonic()
         WAIT_FOR_ELEMENT(browser, '//*[@id="wait-target"]', 3, 1)
         self.assertGreaterEqual(time.monotonic() - start, 0.2)
+        self.assertFalse(browser.iframe_env)
+        self.assertEqual(browser.find_element(By.ID, 'wait-target').text, 'main-ready')
+        selections = []
+        WAIT_FOR_ELEMENT(browser, '//*[@id="absent"]', 3, 1, ['//missing', '//*[@id="wait-target"]'],
+                         selections.append)
+        self.assertEqual(len(selections), 1)
+        self.assertIn('XPath fallback 2', selections[0])
         self.assertFalse(browser.iframe_env)
         self.assertEqual(browser.find_element(By.ID, 'wait-target').text, 'main-ready')
 

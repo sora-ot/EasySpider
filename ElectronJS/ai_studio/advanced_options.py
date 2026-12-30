@@ -1,17 +1,22 @@
 """Validated task options. Credentials live exclusively in model settings."""
 from settings import MAX_REPAIR_ROUNDS, public_config
+from xpath_policy import guidance
 
 
 def defaults(config=None):
     c = config if config is not None else public_config()
+    maintenance = c["maintenance"]
     return {
         "pre_explore": False,
         "auto_sync": False,
+        "use_profile": True,
+        "profile_id": "",
         "pre_max_steps": 8,
+        "exploration_policy": "low_risk",
         "max_actions": c["max_actions"],
         "write_policy": "interactive",
         "semantic_xpath": True,
-        "fallback_count": 3,
+        "fallback_count": 2,
         "popup_policy": "known",
         "script_mode": "prefer_native",
         "strict_verified": c["strict_verified"],
@@ -19,6 +24,10 @@ def defaults(config=None):
         "diagnostic": c["replay_diagnostic"],
         "auto_repair": c["auto_repair_on_replay"],
         "max_rounds": c["repair_max_rounds"],
+        "allow_reexploration": maintenance["allow_exploration"],
+        "reexplore_steps": maintenance["max_actions"],
+        "max_reexplorations": maintenance["max_explorations"],
+        "repair_timeout": maintenance["timeout"],
     }
 
 
@@ -27,8 +36,11 @@ def validated(raw, config=None):
     if not isinstance(raw, dict) or raw.keys() - base.keys():
         raise ValueError("高级选项包含未知设置")
     limits = {"pre_max_steps": (1, 30), "max_actions": (1, max(500, base["max_actions"])),
+              "reexplore_steps": (1, max(30, base["reexplore_steps"])), "max_reexplorations": (0, 5),
+              "repair_timeout": (60, 3600),
               "max_rounds": (1, MAX_REPAIR_ROUNDS), "fallback_count": (0, 3)}
     choices = {"write_policy": ("offline", "interactive", "sample", "test"),
+               "exploration_policy": ("observe", "low_risk"),
                "popup_policy": ("known", "ask_ai", "stop"),
                "script_mode": ("prefer_native", "native_only", "advanced")}
     for k, value in raw.items():
@@ -39,6 +51,8 @@ def validated(raw, config=None):
         if k in choices and value not in choices[k]:
             raise ValueError(f"高级选项 {k} 无效")
     options = {**base, **raw}
+    if not options["use_profile"]:
+        options["profile_id"] = ""
     if options["auto_replay"] and options["write_policy"] != "test":
         raise ValueError("仅测试环境允许自动完整回放")
     return options
@@ -56,13 +70,9 @@ def generation_rules(options):
         "advanced": "允许用浏览器 JS 分解复杂任务，须核对结果和作用域。"
     }
     rules = [popup[options["popup_policy"]], script[options["script_mode"]]]
-    if options["semantic_xpath"]:
-        rules.append("优先稳定业务属性、标签、角色、容器内文本。避免动态 ID、绝对路径、位置索引。")
-    if options["fallback_count"]:
-        rules.append(f"探索 click/input/select/hover 可附 fallback_xpaths 数组，最多 {options['fallback_count']} 个"
-                     "已核对同一目标的备选。只在主路径无匹配时尝试。最终流程只保存已验证的单个 xpath。")
+    rules.append(guidance(options["fallback_count"], options["semantic_xpath"], inspect=True))
     if options["write_policy"] == "offline":
-        rules.append("本次正式探索也在离线副本，无法联网。禁止提交，动态页面及保存结果需后续验证。")
+        rules.append("本次正式探索在离线副本，无法联网。禁止提交，动态页面及保存结果需后续验证。")
     if options["write_policy"] == "sample":
         rules.append("仅以输入表第一条为样本。最终流程仍应按实际行数循环。")
     return "\n".join(rules)
@@ -87,21 +97,28 @@ def resolve_action(driver, action, options):
     from lxml import etree
     if options["script_mode"] == "native_only":
         enforce_native(action)
-    backups = action.pop("fallback_xpaths", [])
+    backups = action.get("fallback_xpaths", [])
     if not backups:
         return
-    if (action["action"] not in ("click", "input", "select", "hover") or not isinstance(backups, list)
+    if (action["action"] not in ("inspect_xpath", "click", "input", "select", "hover", "keypress", "wait")
+            or not action.get("xpath") or not isinstance(backups, list)
             or len(backups) > options["fallback_count"]):
         raise ValueError("备用 XPath 数量或操作类型不符合设置")
+    if any(not isinstance(p, str) or not p.strip() or len(p) > 12000 for p in backups):
+        raise ValueError("备用 XPath 无效")
+    if action["action"] in ("inspect_xpath", "wait"):
+        return
+    action.pop("fallback_xpaths")
     if driver.find_elements(By.XPATH, action["xpath"]):
         return
     # Only resolve before dispatch. Never retry a click or input after it fires.
     for path in backups:
-        if not isinstance(path, str) or len(path) > 12000:
-            raise ValueError("备用 XPath 无效")
         etree.XPath(path)
         hits = driver.find_elements(By.XPATH, path)
+        if not hits:
+            continue
         if len(hits) == 1 and hits[0].is_displayed() and hits[0].is_enabled():
             action["xpath"] = path
             return
+        break
     raise ValueError("主定位未命中，备用 XPath 无唯一可用目标")

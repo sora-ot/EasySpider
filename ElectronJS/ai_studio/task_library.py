@@ -50,6 +50,7 @@ def library():
 
 def native_spec(task):
     """Traverse sequence edges, including loops and branches, ignoring detached nodes."""
+    from browser_backend import normalize_path
     graph = task['graph']
     if not isinstance(graph, list) or graph[0].get('option') != 0:
         raise ValueError('缺少 EasySpider 根节点')
@@ -80,7 +81,13 @@ def native_spec(task):
                 unsupported('子节点')
             step = {'step_id': f'n{idx}', 'wait':float(p.get('wait') or 0)}
             step['native_options'] = {key:p[key] for key in NATIVE_OPTIONS if key in p}
+            if 'framePath' in p:
+                step['frame_path'] = normalize_path(p['framePath'])
             path = str(p.get('xpath') or '')
+            if p.get("fallbackXPaths"):
+                relative_target = op in (2, 7) and p.get("useLoop")
+                step["fallback_xpaths"] = [("." + xp if relative_target and not xp.startswith(".") else xp)
+                                           for xp in p["fallbackXPaths"]]
             if op == 1:
                 if p.get('useLoop') or p.get('cookies'):
                     unsupported('动态导航或附加设置')
@@ -110,7 +117,8 @@ def native_spec(task):
                 for col in p.get('params',[]):
                     attr = {0:'text',1:'text',2:'href',3:'value',4:'src'}.get(int(col.get('nodeType',0)))
                     content = int(col.get('contentType',0))
-                    if (not attr or content not in FIELD_CONTENT or col.get('beforeJS') or col.get('afterJS')
+                    if (not attr or content not in FIELD_CONTENT or col.get('beforeJS') not in (None, '', 'return true;')
+                            or col.get('afterJS')
                             or (col.get('JS') and content not in (9, 14, 15))):
                         unsupported('特殊提取规则')
                     xp = col.get('relativeXPath') or ('//body' if content in (5,6,15) else '')
@@ -124,6 +132,11 @@ def native_spec(task):
                                        iframe=bool(col.get('iframe')), split_line=bool(col.get('splitLine')),
                                        native_content=content, native_attribute=attr, native_js=col.get('JS',''),
                                        download_pic=bool(col.get('downloadPic'))))
+                    if 'framePath' in col:
+                        fields[-1]['frame_path'] = normalize_path(col['framePath'])
+                    if col.get("fallbackXPaths"):
+                        fields[-1]["fallback_xpaths"] = [("." + path if relative and not path.startswith(".") else path)
+                                                         for path in col["fallbackXPaths"]]
                 step.update(op='extract', fields=fields, clear=bool(p.get('clear')),
                             new_line=bool(p.get('newLine',1)))
             elif op == 5:
@@ -145,12 +158,16 @@ def native_spec(task):
                     step.update(kind='xpath',xpath=path)
                 elif mode == 2:
                     step.update(kind='fixed_elements',paths=p['pathList'].splitlines())
+                    if p.get("pathListFallbackXPaths"):
+                        step["path_fallback_xpaths"] = p["pathListFallbackXPaths"]
                 elif mode in (3,4):
                     step.update(kind='text' if mode==3 else 'url',values=p['textList'].splitlines())
                 elif mode == 0 and path in ('','//body') and step['exit_count']:
                     step.update(kind='count',count=step['exit_count'])
                 elif mode == 0 and path:
                     step.update(kind='single', xpath=path, exit_element=p.get('exitElement') or '//body')
+                    if p.get("exitElementFallbackXPaths"):
+                        step["exit_fallback_xpaths"] = p["exitElementFallbackXPaths"]
                 else:
                     unsupported('循环类型')
                 step['steps'] = sequence(nested, True)
@@ -159,14 +176,20 @@ def native_spec(task):
                 for child in nested:
                     option, bp, sub = read(child)
                     kind = int(bp.get('class',0))
-                    if bp.get('iframe') or bp.get('waitElement') or option != 10 or kind not in (0,1,2,5):
+                    if (bp.get('iframe') and 'framePath' not in bp) or bp.get('waitElement') or option != 10 or kind not in (0,1,2,4,5):
                         unsupported('分支条件')
-                    branch = dict(type={0:'default',1:'text',2:'element',5:'js'}[kind],
+                    branch = dict(type={0:'default',1:'text',2:'element',4:'element',5:'js'}[kind],
                                   steps=sequence(sub,scoped))
+                    if 'framePath' in bp:
+                        branch['frame_path'] = normalize_path(bp['framePath'])
                     if kind == 5:
                         branch['code'] = bp['code']
                     elif kind:
-                        branch['xpath' if kind==2 else 'value'] = bp['value']
+                        branch['xpath' if kind in (2,4) else 'value'] = bp['value']
+                    if kind == 4:
+                        branch['relative'] = True
+                    if kind in (2,4) and bp.get("fallbackXPaths"):
+                        branch["fallback_xpaths"] = bp["fallbackXPaths"]
                     branches.append(branch)
                 step.update(op='condition',branches=branches)
             else:
@@ -211,6 +234,10 @@ def convert(original):
         def comparable(nodes):
             graph = copy.deepcopy(nodes)
             for n in graph:
+                # The explanation is display metadata. Older tasks and tasks
+                # compiled before this field was introduced must remain
+                # comparable to their embedded workflow definition.
+                n.pop('description', None)
                 p = n.get('parameters', {})
                 if p.get('v2Action') and p.get('codeMode') == 5:
                     p.pop('code', None)  # The install path changes on migration.

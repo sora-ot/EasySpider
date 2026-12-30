@@ -1,7 +1,7 @@
-"""Replay the initial navigation in a disposable, offline browser.
+"""Capture startup resources and optionally run formal exploration offline.
 
-The only online navigation is the ordinary start of the v2 session. No HTTP
-client, cookie jar, user profile or browser storage is shared with the copy.
+Only the formal offline mode calls copy(). Online exploration loads its
+own tab directly so cross-origin child documents can initialize.
 """
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ class InitialResources:
         original = self.driver
         url = _key(original.current_url)
         if urlsplit(url).scheme not in ('http', 'https'):
-            raise ValueError('预探索仅支持已加载的网页')
+            raise ValueError('离线模式仅支持已加载的网页')
         snapshot = original.execute_script('return document.documentElement.outerHTML')
         options = webdriver.ChromeOptions()
         options.binary_location = original.options.binary_location

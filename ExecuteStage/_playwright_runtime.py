@@ -16,6 +16,10 @@ class Runtime:
         self.facade = facade
         self.elements = {}
         self.pages = {}
+        self.frame_ids = {}
+        self.frame_versions = {}
+        self.frame_counter = 0
+        self.shadow_host = None
         self.page = self.frame = self.context = self.browser = None
         self.dialog = None
         self.dialog_event = asyncio.Event()
@@ -115,6 +119,8 @@ class Runtime:
         if page in self.pages.values():
             return
         self.pages[uuid.uuid4().hex] = page
+        page.on("framenavigated", self._document_changed)
+        page.on("framedetached", self._document_removed)
         page.on("dialog", self.on_dialog)
         page.on("console", lambda message: self.logs.append({
             "level": {"error": "SEVERE", "warning": "WARNING"}.get(message.type, "INFO"),
@@ -254,13 +260,30 @@ class Runtime:
                 selector = _selector(by, value)
                 if not selector.startswith(('xpath=', 'text=')):
                     selector = 'css:light=' + selector
+                async def query():
+                    if self.shadow_host is not None and not iframe:
+                        from frame_context import query_context
+                        from playwright_driver import By
+                        if by in (By.LINK_TEXT, By.PARTIAL_LINK_TEXT):
+                            links = await query_context(frame, self.shadow_host, "a", css=True)
+                            matches = []
+                            for link in links:
+                                content = " ".join((await link.inner_text()).split())
+                                if content == value or (by == By.PARTIAL_LINK_TEXT and value.lower() in content.lower()):
+                                    matches.append(link)
+                                else:
+                                    await link.dispose()
+                            return matches
+                        return await query_context(frame, self.shadow_host, selector.split("=", 1)[1],
+                                                   css=not selector.startswith("xpath="))
+                    return await frame.query_selector_all(selector)
                 try:
-                    handles = await frame.query_selector_all(selector)
+                    handles = await query()
                 except Error as exc:
                     if 'Execution context was destroyed' not in str(exc) or asyncio.get_running_loop().time() >= navigation_deadline:
                         raise
                     await frame.wait_for_load_state('domcontentloaded', timeout=self.page_timeout * 1000)
-                    handles = await frame.query_selector_all(selector)
+                    handles = await query()
                 if handles:
                     if iframe:
                         self.frame = frame
@@ -385,6 +408,15 @@ class Runtime:
                 try { (new Function(p.code)).apply(window, [...p.args, resolve]); }
                 catch(e) { reject(e); }
             })"""
+        if self.shadow_host is not None:
+            from frame_context import SCOPED_DOCUMENT
+            payload["host"] = self.shadow_host
+            # Preserve arguments[] for existing probes, DOM pruning and user scripts.
+            source = "p => {" + SCOPED_DOCUMENT + """
+              const run = new Function('document','return function(){'+p.code+'\\n}')(scopedDocument(p.host));
+              return p.async ? new Promise(resolve=>run.apply(window,[...p.args,resolve])) : run.apply(window,p.args);
+            }"""
+            payload["async"] = asynchronous
         handle = await self.action(self.frame.evaluate_handle(source, payload), self.script_timeout)
         return await self.wrap_result(handle) if handle else None
 
@@ -419,6 +451,84 @@ class Runtime:
         cookie.setdefault("path", "/")
         return await self.context.add_cookies([cookie])
 
+    def _document_changed(self, frame):
+        self.frame_versions[frame] = self.frame_versions.get(frame, 0) + 1
+
+    def _document_removed(self, frame):
+        self.frame_ids.pop(frame, None)
+        self.frame_versions.pop(frame, None)
+
+    def _identity(self, frame):
+        if frame == self.page.main_frame:
+            return "MAIN"
+        if frame not in self.frame_ids:
+            self.frame_counter += 1
+            self.frame_ids[frame] = f"F{self.frame_counter}"
+        return self.frame_ids[frame]
+
+    async def frame_inventory(self):
+        from frame_context import HOST_INFO, SHADOW_INVENTORY, origin
+        main = self.page.main_frame
+        result = []
+        # page.frames excludes stale child_frames left behind after replacements.
+        for frame in self.page.frames:
+            parent = frame.parent_frame
+            if frame.is_detached():
+                continue
+            try:
+                roots = await frame.evaluate(SHADOW_INVENTORY)
+            except Error:
+                roots = []
+            for attrs in roots:
+                paths = attrs.pop("paths")
+                result.append(dict(frame_id=attrs.pop("shadow_id"),
+                    parent_id=attrs.pop("parent_shadow") or self._identity(frame),
+                    kind="shadow", document_version=self.frame_versions.get(frame, 0),
+                    origin=origin(frame.url), document_path=urlsplit(frame.url).path,
+                    host=attrs, candidates=paths, status="ready" if paths else "ambiguous"))
+            if parent is None:
+                continue
+            item = dict(frame_id=self._identity(frame), parent_id=self._identity(parent),
+                        document_version=self.frame_versions.get(frame, 0),
+                        origin=origin(frame.url), document_path=urlsplit(frame.url).path, status="ready")
+            try:
+                host = await frame.frame_element()
+                try:
+                    attrs = await host.evaluate(HOST_INFO)
+                finally:
+                    await host.dispose()
+                item["candidates"] = attrs.pop("paths")
+                item["parent_id"] = attrs.pop("parent_shadow") or item["parent_id"]
+                item["host"] = attrs
+                if not item["candidates"]:
+                    item["status"] = "shadow_host" if attrs["shadow"] else "ambiguous"
+                elif frame.url.startswith(("chrome-error:", "chrome:", "file:", "devtools:")):
+                    item["status"] = "unavailable"
+            except Error:
+                item["status"] = "detached"
+            result.append(item)
+        return {"frames": result, "document_version": self.frame_versions.get(main, 0)}
+
+    async def _leave_shadow(self):
+        host, self.shadow_host = self.shadow_host, None
+        if host is not None:
+            await host.dispose()
+
+    async def enter_path(self, path, expected):
+        from frame_context import resolve_context
+        await self._leave_shadow()
+        self.frame = self.page.main_frame
+        self.facade.iframe_env = False
+        self.facade.frame_resolution = []
+
+        def reached(frame, host):
+            self.frame, self.shadow_host = frame, host
+            self.facade.iframe_env = frame != self.page.main_frame
+
+        await resolve_context(self.page, path, self.facade.frame_resolution, reached=reached,
+                              identity=lambda f: (self._identity(f), self.frame_versions.get(f, 0)),
+                              expected=expected)
+
     async def switch_frame(self, action, value=None):
         from playwright_driver import WebElement, NoSuchElementException
         if action == "default":
@@ -433,6 +543,7 @@ class Runtime:
             target = next((f for f in self.frame.child_frames if f.name == value), None)
         if target is None:
             raise NoSuchElementException(f"Frame not found: {value}")
+        await self._leave_shadow()
         self.frame = target
         self.facade.iframe_env = target != self.page.main_frame
 
@@ -441,6 +552,7 @@ class Runtime:
         page = self.pages.get(handle)
         if page is None or page.is_closed():
             raise NoSuchWindowException("Window has closed")
+        await self._leave_shadow()
         self.page, self.frame = page, page.main_frame
         self.facade.iframe_env = False
 
@@ -448,6 +560,7 @@ class Runtime:
         return [key for key, page in self.pages.items() if not page.is_closed()]
 
     async def navigation(self, action, *args):
+        await self._leave_shadow()
         fn = {"get": self.page.goto, "refresh": self.page.reload, "back": self.page.go_back,
               "forward": self.page.go_forward}[action]
         strategy = getattr(self.facade.options, "page_load_strategy", "normal")

@@ -197,21 +197,22 @@ def validate_repair_max_rounds(value) -> int:
 def repair_max_rounds(env=None) -> int:
     raw = setting("AI_RPA_REPAIR_MAX_ROUNDS", env).strip()
     if not raw:
-        return 2
+        return 3
     return validate_repair_max_rounds(raw)
 
 
 def maintenance_options(env=None):
     values = read_env() if env is None else env
-    def integer(name, default, upper):
+    def integer(name, default, upper, lower=1):
         raw = setting(name, values).strip() or str(default)
-        if not raw.isdecimal() or not 1 <= int(raw) <= upper:
-            raise ValueError(f"{name} 需要 1 到 {upper} 的整数")
+        if not raw.isdecimal() or not lower <= int(raw) <= upper:
+            raise ValueError(f"{name} 需要 {lower} 到 {upper} 的整数")
         return int(raw)
     key = "AI_RPA_ALLOW_REEXPLORATION"
     return dict(allow_exploration=_parse_bool_setting(key, setting(key, values), default=True),
                 max_actions=integer("AI_RPA_REEXPLORATION_STEPS", 12, 100),
-                timeout=integer("AI_RPA_MAINTENANCE_TIMEOUT", 180, 3600))
+                max_explorations=integer("AI_RPA_MAX_REEXPLORATIONS", 2, 5, 0),
+                timeout=integer("AI_RPA_MAINTENANCE_TIMEOUT", 600, 3600, 60))
 
 
 def _parse_bool_setting(name: str, raw: str, *, default: bool) -> bool:

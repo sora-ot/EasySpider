@@ -85,7 +85,7 @@ def _journal(record):
         stream.write(json.dumps(record, ensure_ascii=False, default=str) + '\n')
 
 
-def _capture_dom_snapshot(browser, *, step_id=None, op='', error='', filename='failure_snapshot.json', overwrite=False):
+def _capture_dom_snapshot(browser, *, step_id=None, op='', error='', filename='failure_snapshot.json', overwrite=False, failure=None):
     if not _in_v2_sandbox():
         return False
     target = Path(filename)
@@ -130,6 +130,23 @@ def _capture_dom_snapshot(browser, *, step_id=None, op='', error='', filename='f
             'pruned_html': raw_html,
             'prune_metrics': {},
         }
+    path = getattr(browser, '_active_frame_path', None)
+    if path is not None:
+        resolution = getattr(browser, 'frame_resolution', [])
+        reached = sum(bool(r.get("matched")) for r in resolution)
+        payload.update(frame_path=path, snapshot_path=path[:reached], frame_resolution=resolution,
+                       main_url=browser.current_url,
+                       failure_type=getattr(failure, 'kind', 'ELEMENT_NOT_FOUND' if 'ZERO_MATCH' in error else ''),
+                       failed_level=getattr(failure, 'level', None))
+    if not path and not getattr(browser, "iframe_env", False):
+        # Keep sibling documents separate. A child is never part of the parent XPath tree.
+        try:
+            from frame_observation import FrameObservation
+            _, view = FrameObservation(browser, "safe_clean", budget=60000).capture(({}, {}))
+            if view.get("frames"):
+                payload["frames"] = view["frames"]
+        except Exception as exc:
+            payload["frame_observation_error"] = str(exc)[:200]
     target.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     return True
 
@@ -144,6 +161,20 @@ def execute(executor, payload):
     browser = executor.browser
     op = action['op']
     step_id = action.get('step_id')
+    def locators():
+        from utils import replace_field_values
+        for raw in [action.get('xpath', '//body'), *action.get('fallback_xpaths', [])]:
+            yield replace_field_values(raw, executor.outputParameters, executor)
+
+    def target():
+        for rank, path in enumerate(locators()):
+            hits = browser.find_elements(By.XPATH, path)
+            if hits:
+                if rank:
+                    executor.print_and_log(f"XPath fallback {rank}: {path}")
+                return path, hits[0]
+        raise ValueError(f"Element not found: xpath={action.get('xpath')}")
+
     try:
         if op == 'load_inputs':
             v2_dir = str(Path(__file__).resolve().parent)
@@ -194,42 +225,48 @@ def execute(executor, payload):
             )
             result = summary
         elif op == 'step_probe':
-            from utils import replace_field_values
-            raw_xpath = action.get('xpath', '')
-            path = replace_field_values(raw_xpath, executor.outputParameters, executor)
             target_op = action.get('target_op', '')
             scope_id = action.get('scope_id')
-            probe = browser.execute_script(
-                '''
-                const scopeId = arguments[0];
-                const xpath = arguments[1];
-                const root = scopeId ? (window.__rpa_scopes && window.__rpa_scopes[scopeId]) : document;
-                if (!root) return { matched: 0, visible: false, url: location.href, missing_scope: true };
-                const snap = document.evaluate(xpath, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-                const matched = snap.snapshotLength;
-                let visible = false;
-                let firstTag = '';
-                let firstText = '';
-                if (matched > 0) {
-                  const el = snap.snapshotItem(0);
-                  firstTag = (el && el.tagName) ? el.tagName.toLowerCase() : '';
-                  firstText = (el && el.textContent ? el.textContent.trim() : '').slice(0, 80);
-                  if (el && el.nodeType === 1) {
-                    const cs = window.getComputedStyle(el);
-                    const rect = el.getBoundingClientRect();
-                    const isTransparentCheckable = firstTag === 'input'
-                      && /^(checkbox|radio)$/i.test((el.getAttribute('type') || el.type || '').trim());
-                    const opacityOk = isTransparentCheckable ? true : (cs.opacity !== '0');
-                    visible = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse'
-                              && opacityOk && cs.pointerEvents !== 'none'
-                              && (rect.width > 0 || rect.height > 0);
-                  }
-                }
-                return { matched, visible, first_tag: firstTag, first_text: firstText, url: location.href, missing_scope: false };
-                ''',
-                scope_id,
-                path,
-            )
+            for rank, path in enumerate(locators()):
+                if action.get("legacy_iframe") and not scope_id:
+                    # The old native scanner enters the first matching child.
+                    browser.switch_to.default_content()
+                    if not browser.find_elements(By.XPATH, path, iframe=True):
+                        probe = {"matched": 0, "visible": False}
+                        continue
+                probe = browser.execute_script(
+                    '''
+                    const scopeId = arguments[0];
+                    const xpath = scopeId && arguments[1].startsWith("/") ? "." + arguments[1] : arguments[1];
+                    const root = scopeId ? (window.__rpa_scopes && window.__rpa_scopes[scopeId]) : document;
+                    if (!root) return { matched: 0, visible: false, url: location.href, missing_scope: true };
+                    const snap = document.evaluate(xpath, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+                    const matched = snap.snapshotLength;
+                    let visible = false;
+                    let firstTag = '';
+                    let firstText = '';
+                    if (matched > 0) {
+                      const el = snap.snapshotItem(0);
+                      firstTag = (el && el.tagName) ? el.tagName.toLowerCase() : '';
+                      firstText = (el && el.textContent ? el.textContent.trim() : '').slice(0, 80);
+                      if (el && el.nodeType === 1) {
+                        const cs = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        const isTransparentCheckable = firstTag === 'input'
+                          && /^(checkbox|radio)$/i.test((el.getAttribute('type') || el.type || '').trim());
+                        const opacityOk = isTransparentCheckable ? true : (cs.opacity !== '0');
+                        visible = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse'
+                                  && opacityOk && cs.pointerEvents !== 'none'
+                                  && (rect.width > 0 || rect.height > 0);
+                      }
+                    }
+                    return { matched, visible, first_tag: firstTag, first_text: firstText, url: location.href, missing_scope: false };
+                    ''',
+                    scope_id,
+                    path,
+                )
+                if probe.get('matched') or probe.get('missing_scope'):
+                    break
             matched = int(probe.get('matched', 0))
             visible = bool(probe.get('visible', False))
             err = ''
@@ -248,15 +285,22 @@ def execute(executor, payload):
                     filename='failure_snapshot.json',
                     overwrite=False,
                 )
+                if action.get("legacy_iframe"):
+                    browser.switch_to.default_content()
                 _journal({
                     'op': op, 'step_id': step_id, 'target_op': target_op,
+                    'frame_path': action.get('frame_path', []),
                     'xpath': path, 'matched': matched, 'visible': visible,
                     'url': probe.get('url', ''), 'ok': False, 'error': err,
                 })
                 return
+            if action.get("legacy_iframe"):
+                browser.switch_to.default_content()
             _journal({
                 'op': op, 'step_id': step_id, 'target_op': target_op,
                 'xpath': path, 'matched': matched, 'visible': visible,
+                'frame_path': action.get('frame_path', []),
+                'locator_index': rank,
                 'url': probe.get('url', ''), 'ok': True,
                 'result': {'matched': matched, 'visible': visible, 'first_tag': probe.get('first_tag', '')},
             })
@@ -273,9 +317,15 @@ def execute(executor, payload):
             _journal({'op': op, 'step_id': step_id, 'ok': True, 'result': {'saved': 'last_snapshot.json'}})
             return
         elif op == 'navigation_before':
-            from utils import replace_field_values
-            path=replace_field_values(action['xpath'],executor.outputParameters,executor)
-            element=browser.find_element(By.XPATH,path)
+            executor._v2_click_target = None
+            # The designer may have changed the native node since the bridge was compiled.
+            click = next((n["parameters"] for n in getattr(executor, "procedure", [])
+                          if step_id and n.get("v2StepId") == step_id and n["option"] == 2), None)
+            if click and (action.get("fallback_xpaths") or click.get("fallbackXPaths")):
+                action.update(xpath=click["xpath"], fallback_xpaths=click.get("fallbackXPaths", []))
+            path, element = target()
+            if action.get('fallback_xpaths'):
+                executor._v2_click_target = (step_id, path, element)
             try:
                 browser.execute_script(
                     'arguments[0].scrollIntoView({block:"center",inline:"nearest"});',
@@ -347,13 +397,20 @@ def execute(executor, payload):
                 time.sleep(.1)
         elif op == 'input':
             from utils import replace_field_values
-            resolved_xpath = replace_field_values(action['xpath'], executor.outputParameters, executor)
-            element = browser.execute_script('''
-                const root=arguments[0] ? window.__rpa_scopes[arguments[0]] : document;
-                const matches=document.evaluate(arguments[1],root,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);
-                if(matches.snapshotLength!==1)throw new Error('input XPath must match exactly one element, got '+matches.snapshotLength);
-                return matches.snapshotItem(0);
-            ''', action.get('scope_id'), resolved_xpath)
+            element = None
+            for rank, resolved_xpath in enumerate(locators()):
+                element = browser.execute_script('''
+                    const root=arguments[0] ? window.__rpa_scopes[arguments[0]] : document;
+                    const matches=document.evaluate(arguments[1],root,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);
+                    if(matches.snapshotLength>1)throw new Error('input XPath must match exactly one element, got '+matches.snapshotLength);
+                    return matches.snapshotItem(0);
+                ''', action.get('scope_id'), resolved_xpath)
+                if element is not None:
+                    break
+            if element is None:
+                raise ValueError('input XPath must match exactly one element, got 0')
+            if rank:
+                executor.print_and_log(f"XPath fallback {rank}: {resolved_xpath}")
             value = action.get('value', '')
             if 'value_js' in action:
                 value = browser.execute_script(action['value_js'])
@@ -382,18 +439,11 @@ def execute(executor, payload):
             if result != text_value:
                 raise ValueError('Input readback mismatch: '+str(result))
         elif op == 'keypress':
-            from utils import replace_field_values
-            resolved_xpath = replace_field_values(action.get('xpath', '//body'), executor.outputParameters, executor)
-            element = browser.find_element(By.XPATH, resolved_xpath)
+            _, element = target()
             element.send_keys(getattr(Keys, action['key']))
             time.sleep(float(action.get('wait', 0.1)))
             result = action['key']
         elif op in ('assert', 'wait'):
-            from utils import replace_field_values
-            resolved_xpath = (
-                replace_field_values(action['xpath'], executor.outputParameters, executor)
-                if action.get('xpath') else ''
-            )
             timeout_sec = float(action.get('timeout', 10))
             deadline = time.monotonic() + timeout_sec
             assert_nav_deadline = time.monotonic() + 0.5
@@ -402,7 +452,7 @@ def execute(executor, payload):
                     if action.get('code'):
                         result = browser.execute_script(action['code'])
                     else:
-                        result = bool(browser.find_elements(By.XPATH, resolved_xpath))
+                        result = any(browser.find_elements(By.XPATH, xp) for xp in locators())
                 except Exception as exc:
                     if _is_transient_navigation_error(exc):
                         limit = assert_nav_deadline if op == 'assert' else deadline

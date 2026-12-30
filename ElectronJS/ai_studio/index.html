@@ -29,8 +29,22 @@
   <p id="error" class="error" role="alert"></p>
   <dialog id="library-dialog" aria-labelledby="library-title">
     <button type="button" class="plain close" onclick="this.closest('dialog').close()" aria-label="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button><h2 id="library-title">从 EasySpider 导入</h2>
-    <p class="hint">选中任务后将在工作台打开副本。修改后同步会创建新的任务编号。</p>
-    <input type="search" id="library-search" aria-label="搜索任务" placeholder="按编号、任务名或站点搜索">
+    <p class="hint">两种方式同步时都会创建新编号，原任务会保留。</p>
+    <div class="import-modes" role="radiogroup" aria-label="导入用途">
+      <label><input type="radio" name="import-mode" id="import-edit" value="edit" checked>
+        <span><strong>修改已有流程</strong><small>沿用原来的表格，可追加新表。</small></span></label>
+      <label><input type="radio" name="import-mode" id="import-template" value="template">
+        <span><strong>用作模板新建</strong><small>复用步骤，为新任务重新选表。</small></span></label>
+    </div>
+    <div class="library-tools">
+      <input type="search" id="library-search" aria-label="搜索任务" placeholder="按编号、任务名或站点搜索">
+      <select id="library-sort" aria-label="任务排序">
+        <option value="modified-desc">修改时间 · 最新在前</option>
+        <option value="modified-asc">修改时间 · 最早在前</option>
+        <option value="id-desc">编号 · 从大到小</option>
+        <option value="id-asc">编号 · 从小到大</option>
+      </select>
+    </div>
     <div id="library-list"></div>
     <div id="library-error" role="alert" class="error"></div>
     <div class="actions"><span id="library-count" class="hint"></span><span class="spacer"></span>
@@ -41,10 +55,21 @@
     <form id="advanced-form">
       <h2 id="options-title">高级选项</h2>
       <p class="hint" id="options-scope"></p>
+      <fieldset><legend>浏览器用户信息</legend>
+        <label><input type="checkbox" name="use_profile">使用已保存的用户信息</label>
+        <select name="profile_id" aria-label="用户信息文件夹"></select>
+        <p class="hint" id="profile-note"></p>
+      </fieldset>
       <fieldset><legend>页面预探索</legend>
-        <div class="grid"><div><label><input type="checkbox" name="pre_explore">启用独立预探索</label>
-        <p class="hint">在离线副本发现入口和弹窗，禁止真实提交。依赖联网的步骤留到正式探索核对。</p></div>
+        <div class="grid"><div><label><input type="checkbox" name="pre_explore">启用在线预探索</label>
+        <p class="hint">先查看页面结构和控件，形成计划后再正式生成。预探索和故障探索共用下方的操作权限。</p></div>
         <div><label for="pre-limit">最多探索步数</label><input type="number" name="pre_max_steps" id="pre-limit" required min="1" max="30"></div></div>
+        <label for="exploration-policy">探索操作权限</label>
+        <select name="exploration_policy" id="exploration-policy">
+          <option value="low_risk">允许低风险交互（提示词约束）</option>
+          <option value="observe">仅观察页面</option>
+        </select>
+        <p class="hint">两种模式都可查看框架和控件细节。交互模式仅通过提示词约束危险操作，网页可能真实提交或写入数据。敏感任务请选择仅观察。此设置不限制正式生成和完整回放。</p>
       </fieldset>
       <fieldset><legend>正式探索 · 交互式生成</legend>
         <div class="grid">
@@ -62,15 +87,26 @@
           <option value="prefer_native">优先使用原生节点</option><option value="native_only">禁止模型脚本</option><option value="advanced">允许复杂脚本</option>
         </select></div></div>
         <div class="grid"><label><input type="checkbox" name="semantic_xpath">优先生成语义 XPath</label>
-          <div><label for="fallback-count">探索备用 XPath 数量</label><input type="number" id="fallback-count" name="fallback_count" required min="0" max="3"></div></div>
-        <p class="hint">弹窗和语义定位偏好将发送给模型。备用定位只用于探索，填 0 关闭。</p>
+          <div><label for="fallback-count">备用 XPath 数量</label><input type="number" id="fallback-count" name="fallback_count" required min="0" max="3"></div></div>
+        <p class="hint">仅保存与主路径匹配相同元素及顺序的备用路径。执行时仅在零匹配时按顺序切换，填 0 关闭生成。</p>
       </fieldset>
       <fieldset><legend>验证和回放</legend>
         <label><input type="checkbox" name="strict_verified">所有定位和脚本都取得验证证据后再生成</label>
         <label><input type="checkbox" name="auto_replay">生成后自动完整回放（仅测试环境）</label>
         <label><input type="checkbox" name="diagnostic">回放时记录诊断快照</label>
+      </fieldset>
+      <fieldset><legend>故障修复</legend>
         <div class="grid"><label><input type="checkbox" name="auto_repair">回放失败后自动诊断修复</label>
         <div><label for="max-rounds">最多修复轮数</label><input type="number" name="max_rounds" id="max-rounds" required min="1" max="5"></div></div>
+        <label><input type="checkbox" name="allow_reexploration">首次修复失败后重新探索</label>
+        <div class="grid">
+          <div><label for="fault-steps">单次重新探索步数</label><input type="number" id="fault-steps" name="reexplore_steps" min="1" max="30" required></div>
+          <div><label for="fault-count">最多重新探索次数</label><input type="number" id="fault-count" name="max_reexplorations" min="0" max="5" required></div>
+        </div>
+        <p class="hint" id="repair-note"></p>
+        <label for="repair-timeout">修复总超时（秒）</label>
+        <input id="repair-timeout" name="repair_timeout" type="number" required min="60" max="3600">
+        <p class="hint">手动和自动修复共用这些设置。每轮最多回放一个候选，完整回放可能触发真实操作。</p>
       </fieldset>
       <fieldset><legend>同步到 EasySpider</legend>
         <label><input type="checkbox" name="auto_sync">生成或确认修改后自动同步</label>
@@ -99,49 +135,90 @@
 
   <dialog id="profile-browser-card" aria-label="站点登录">
     <button type="button" class="plain close" onclick="this.closest('dialog').close()" aria-label="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button><h2>站点登录</h2>
-    <p class="hint">使用 EasySpider 用户信息打开网站。登录完成后请先关闭浏览器，再开始在线探索。离线预探索只能查看已加载的页面副本。</p>
-    <label for="profile-url">目标站点网址</label>
-    <input id="profile-url" placeholder="例如：https://s.taobao.com/ 或 https://www.xiaohongshu.com/">
-    <div class="actions">
-      <button id="open-profile-browser" type="button">打开浏览器</button>
-      <button id="close-profile-browser" type="button" class="secondary" disabled>关闭预登录浏览器</button>
-      <button id="refresh-profiles" type="button" class="secondary">刷新列表</button>
+    <div class="profile-tools">
+      <span class="hint" id="profile-count" aria-live="polite"></span>
+      <span class="spacer"></span><button id="refresh-profiles" class="plain">刷新</button>
+      <button id="create-profile">＋ 新建文件夹</button>
     </div>
-    <div id="profile-info" class="meta hidden"></div>
-    <details id="saved-profiles-details" class="profiles-box">
-      <summary id="saved-profiles-summary">查看已保存的站点用户信息目录</summary>
-      <p id="profiles-root-hint" class="hint" style="margin:8px 0 4px;font-size:13px"></p>
-      <div id="saved-profiles-list" class="compact-list"></div>
-    </details>
+    <div id="profile-list" role="group" aria-label="选择用户信息文件夹"></div>
+    <div class="profile-pager">
+      <button id="profile-prev" class="secondary">上一页</button>
+      <span class="hint" id="profile-page" aria-live="polite"></span>
+      <button id="profile-next" class="secondary">下一页</button>
+    </div>
+    <p id="login-selection" class="hint"></p>
+    <label for="profile-url">目标站点网址</label>
+    <div class="login-launch">
+      <input id="profile-url" placeholder="https://example.com/" inputmode="url">
+      <button id="open-profile-browser" type="button" disabled>打开浏览器</button>
+    </div>
+    <div id="active-logins"></div>
+    <div id="profile-info" class="meta" role="status"></div>
     <p class="error" id="profile-error" role="alert"></p>
+  </dialog>
+  <dialog id="profile-form-dialog" aria-labelledby="profile-form-title">
+    <form id="profile-editor">
+      <h2 id="profile-form-title">新建文件夹</h2>
+      <label for="profile-name" id="profile-name-label">文件夹名称</label>
+      <input id="profile-name" required maxlength="60" placeholder="例如 工作账号或个人账号">
+      <label for="profile-description">文件夹说明</label>
+      <textarea id="profile-description" maxlength="500" rows="4" placeholder="可选，记录用途或适用站点"></textarea>
+      <p class="error" id="profile-edit-error" role="alert"></p>
+      <div class="actions end"><button type="button" id="cancel-profile" class="secondary">取消</button>
+        <button type="submit" id="save-profile">创建</button></div>
+    </form>
+  </dialog>
+  <dialog id="profile-delete-dialog" aria-labelledby="profile-delete-title">
+    <h2 id="profile-delete-title">确认删除文件夹？</h2>
+    <strong id="delete-profile-name"></strong>
+    <p class="hint" id="delete-profile-path"></p>
+    <p>此文件夹会移到本地回收目录。使用它的任务需要重新选择用户信息。</p>
+    <p class="error" id="profile-delete-error" role="alert"></p>
+    <div class="actions end">
+      <button id="cancel-profile-delete" class="secondary" autofocus>取消</button>
+      <button id="confirm-profile-delete">确认删除</button>
+    </div>
   </dialog>
 
   <section id="chat-card">
     <h1 id="greeting">想让浏览器帮你做什么？</h1>
-    <div id="chat-log" class="chat-log" role="log" aria-label="流程对话"></div>
-    <div class="composer">
-      <div id="attached-inputs-bar" class="pill-bar hidden" aria-label="已附加的输入表格"></div>
-      <textarea id="chat-input" rows="3" aria-label="流程需求" placeholder="描述目标网站、操作步骤和希望得到的结果…"></textarea>
-      <div class="toolbar">
-        <input type="file" id="excel-file-input" class="hidden" accept=".xlsx,.csv">
-        <button id="upload-excel" class="plain" title="上传 Excel 或 CSV"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>上传表格</button>
-        <select id="existing-input-select" class="hidden" aria-label="选择已上传的表格"></select>
-        <button id="task-options" class="plain" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h4m4 0h10M7 7a2 2 0 1 1 4 0 2 2 0 1 1-4 0M3 17h10m4 0h4m-8 0a2 2 0 1 1 4 0 2 2 0 1 1-4 0"/></svg>本任务选项</button>
-        <span class="spacer"></span><small id="char-count"></small>
-        <button id="send" title="发送 (Ctrl + Enter)" aria-label="发送" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+    <div class="conversation">
+      <div id="chat-log" class="chat-log" role="log" aria-label="流程对话"></div>
+      <button id="chat-latest" class="secondary jump-latest" aria-controls="chat-log" hidden>↓ 最新对话</button>
+    </div>
+    <div id="plan-composer">
+      <div id="composer-panel">
+        <div class="composer">
+          <div id="attached-inputs-bar" class="pill-bar hidden" aria-label="已附加的输入表格"></div>
+          <textarea id="chat-input" rows="3" aria-label="流程需求" placeholder="描述目标网站、操作步骤和希望得到的结果…"></textarea>
+          <textarea id="edit-message" class="hidden" rows="3" aria-label="修改要求" maxlength="1000" placeholder="描述要修改的步骤，例如按订单号关联两张表，填写对应的收货地址…"></textarea>
+          <div class="toolbar">
+            <input type="file" id="excel-file-input" class="hidden" accept=".xlsx,.csv" multiple>
+            <button id="upload-excel" class="plain" title="上传 Excel 或 CSV"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>上传表格</button>
+            <select id="existing-input-select" class="hidden" aria-label="选择已上传的表格"></select>
+            <button id="task-options" class="plain" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h4m4 0h10M7 7a2 2 0 1 1 4 0 2 2 0 1 1-4 0M3 17h10m4 0h4m-8 0a2 2 0 1 1 4 0 2 2 0 1 1-4 0"/></svg>本任务选项</button>
+            <span class="spacer"></span><small id="char-count"></small>
+            <button id="send" title="发送 (Ctrl + Enter)" aria-label="发送" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+            <button id="propose-edit" class="hidden" title="生成局部修改建议 (Ctrl + Enter)">生成局部修改建议</button>
+          </div>
+        </div>
+        <div id="upload-hint" class="hint" role="status"></div>
       </div>
     </div>
-    <div id="upload-hint" class="hint"></div>
-    <div id="suggestions">
-      <button data-example="采集 https://books.toscrape.com/ 前 3 页图书的书名、价格和详情链接，导出 CSV。"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v14H3zM3 10h18M3 15h18M10 5v14"/></svg>采集网页数据</button>
-      <button data-example="根据我上传的表格，逐行填写目标网站的表单，提交前停下让我确认。"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v16H5zM8 9h8M8 13h5M8 17h4"/></svg>批量填写表单</button>
-      <button id="edit-existing"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l-1 4 4-1L20 7l-3-3zM14 7l3 3M12 20h8"/></svg>修改已有流程</button>
-    </div>
-    <div class="detail-row"><span id="options-label"></span><small id="turn-hint"></small></div>
+    <small id="turn-hint" class="hidden"></small>
     <div class="actions"><span id="chat-hint" class="hint"></span><span class="spacer"></span><button id="run" disabled>确认计划并开始探索</button></div>
   </section>
 
-  <section id="progress-card" class="card hidden"><h2>网页探索与生成</h2><p id="status" class="status"></p><ol id="events"></ol></section>
+  <section id="progress-card" class="card hidden" aria-labelledby="progress-title">
+    <h2 id="progress-title">网页探索与生成</h2>
+    <ol id="events" aria-label="探索记录" aria-live="polite" aria-relevant="additions"></ol>
+    <p id="status" role="status"></p>
+    <details id="progress-details" hidden><summary>查看错误详情</summary><p class="meta" id="progress-error"></p></details>
+    <button id="progress-latest" class="secondary jump-latest" hidden>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg>
+      <span>回到底部</span>
+    </button>
+  </section>
   <section id="login-card" class="card hidden"><h2>请在浏览器中登录</h2><p class="hint">AI 已暂停观察。请在刚打开的 Chrome 中自行输入账号、密码并完成验证；这些操作不会写入流程。完成后点击下方按钮，系统会重新打开目标页验证登录状态。</p><div class="actions"><button id="login-complete">已完成登录</button><button id="cancel-login" class="secondary">取消探索</button></div></section>
   <section id="result-card" class="card hidden">
     <div class="editor-heading"><h2 id="result-name">当前流程</h2><button id="sync">同步到 EasySpider</button></div>
@@ -160,17 +237,21 @@
     <p id="workflow-version" class="hint"></p><p id="samples-state" class="hint"></p>
     <p class="hint">点击节点查看 XPath、脚本和参数；修改要求可直接告诉 AI。</p>
     <div class="wf-preview" id="workflow-preview">
-      <div class="wf-toolbar"><div class="wf-toolbar-title">当前流程 <span class="wf-readonly">只读预览</span></div><div class="wf-zoom"><button id="workflow-zoom-out" aria-label="缩小流程图" title="缩小">−</button><output id="workflow-zoom-value" aria-live="polite">100%</output><button id="workflow-zoom-in" aria-label="放大流程图" title="放大">＋</button><button id="workflow-fit">适应宽度</button></div></div>
+      <div class="wf-toolbar"><div class="wf-toolbar-title">当前流程 <span class="wf-readonly">只读预览</span></div><div class="wf-zoom"><button id="workflow-zoom-out" aria-label="缩小流程图" title="缩小">−</button><output id="workflow-zoom-value" aria-live="polite">100%</output><button id="workflow-zoom-in" aria-label="放大流程图" title="放大">＋</button><button id="workflow-fit">适应宽度</button><button id="workflow-expand" aria-haspopup="dialog">查看大图</button></div></div>
       <div id="workflow-summary" class="wf-summary"></div>
       <div class="wf-layout"><div id="workflow-viewport" class="wf-viewport" tabindex="0" aria-label="只读流程图，可滚动浏览"><div id="workflow-stage" class="wf-stage"><div id="workflow-surface" class="wf-surface"><svg id="workflow-links" class="wf-links" aria-hidden="true"></svg><div id="workflow-nodes" class="wf-nodes"></div></div></div></div><aside id="workflow-inspector" class="wf-inspector" aria-label="只读节点详情"></aside></div>
       <div class="wf-legend"><span class="wf-kind-open">网页操作</span><span class="wf-kind-extract">提取</span><span class="wf-kind-loop">循环</span><span class="wf-kind-judge">判断 / 分支</span></div>
     </div>
-    <h3>让 AI 修改当前流程</h3><p class="hint">先查看修改区间。需要网页证据时，确认后才会在浏览器执行前缀和局部探索。可在应用前独立验证整个候选流程。</p>
-    <textarea id="edit-message" maxlength="1000" placeholder="例如：只将采集页数从3页改为5页，并把价格字段改名为商品价格"></textarea>
-    <div class="actions"><button id="propose-edit">生成局部修改建议</button></div>
-    <p id="edit-progress" role="status" class="meta"></p>
+    <dialog id="workflow-large" aria-label="流程图大图"></dialog>
+    <h3 id="edit-title">让 AI 修改当前流程</h3>
+    <p id="edit-intro" class="hint">描述想改的地方。AI 有疑问时，直接在下方回复。确认应用后流程才会更新。</p>
+    <div class="conversation">
+      <div id="edit-log" class="chat-log" role="log" aria-label="流程修改对话"></div>
+      <button id="edit-latest" class="secondary jump-latest" aria-controls="edit-log" hidden>↓ 最新对话</button>
+    </div>
     <div id="edit-proposal" class="hidden">
-      <h3>待确认的修改</h3><p id="edit-summary" class="meta"></p><div id="edit-changes"></div>
+      <h3 id="proposal-title">待确认的修改</h3><p id="edit-summary" class="meta"></p><div id="edit-changes"></div>
+      <p id="edit-outdated" class="hidden" role="status">表格已变更，请重新生成修改建议。</p>
       <div id="edit-live" class="hidden">
         <label>循环预演 <select id="edit-loop-mode">
           <option value="sample">独立行抽样</option><option value="until_target">执行到目标分支</option>
@@ -185,6 +266,13 @@
         <button id="confirm-edit">确认应用修改</button>
         <button id="discard-edit" class="secondary">放弃建议</button>
       </div>
+    </div>
+    <p id="edit-progress" role="status" class="meta"></p>
+    <div id="template-inputs" class="hidden"></div>
+    <div id="edit-composer"></div>
+    <div id="edit-clarify" class="hidden">
+      <span class="hint">可一次回答多个问题，也可以分次补充。</span>
+      <button id="cancel-clarify" class="plain">结束本轮修改</button>
     </div>
   </section>
     </div>

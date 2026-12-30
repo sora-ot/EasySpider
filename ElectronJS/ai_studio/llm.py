@@ -7,6 +7,8 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from settings import (
     DEFAULT_MODELS,
@@ -17,6 +19,24 @@ from settings import (
     llm_timeout,
     validate_model_name,
 )
+
+
+_remaining = ContextVar("repair_time_remaining", default=None)
+
+
+@contextmanager
+def model_deadline(check):
+    """Share one wall-clock budget across transport retries, without affecting other sessions."""
+    token = _remaining.set(check)
+    try:
+        yield
+    finally:
+        _remaining.reset(token)
+
+
+def _bounded(seconds):
+    check = _remaining.get()
+    return min(seconds, check()) if check else seconds
 
 RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
@@ -162,6 +182,8 @@ def _read_sse_chat_completion(response, *, stop_first_object=False):
     truncated_early = False
 
     for raw_line in response:
+        if _remaining.get():
+            _remaining.get()()
         line = raw_line.decode("utf-8", "replace").strip()
         if not line:
             continue
@@ -265,6 +287,7 @@ def _post(url, payload, headers):
     stream_fallbacks = 0
 
     while True:
+        request_timeout = _bounded(timeout)
         data = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         accept = "text/event-stream, application/json" if want_stream else "application/json"
         # Identify this application explicitly: some API gateways reject urllib's
@@ -272,7 +295,7 @@ def _post(url, payload, headers):
         req = urllib.request.Request(url, data=data, headers={
             "User-Agent": "ai-rpa-prototype/0.1", "Accept": accept, **headers}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with urllib.request.urlopen(req, timeout=request_timeout) as response:
                 content_type = (response.headers.get("Content-Type") or "").lower()
                 if want_stream or "text/event-stream" in content_type:
                     return _read_sse_chat_completion(response, stop_first_object=stop_first)
@@ -302,7 +325,7 @@ def _post(url, payload, headers):
             if exc.code in RETRYABLE_HTTP_CODES and transport_attempt < retries:
                 transport_attempt += 1
                 last_exc = RuntimeError(f"模型 API 返回 HTTP {exc.code}: {detail}")
-                time.sleep(min(6.0, 1.5 * transport_attempt))
+                time.sleep(_bounded(min(6.0, 1.5 * transport_attempt)))
                 continue
             raise RuntimeError(f"模型 API 返回 HTTP {exc.code}: {detail}") from exc
         except (
@@ -318,7 +341,7 @@ def _post(url, payload, headers):
             last_exc = exc
             if transport_attempt < retries:
                 transport_attempt += 1
-                time.sleep(min(6.0, 1.5 * transport_attempt))
+                time.sleep(_bounded(min(6.0, 1.5 * transport_attempt)))
                 continue
             raise
 

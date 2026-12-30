@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const {launchBrowser, By, Select} = require('../ElectronJS/playwright_browser');
+const {launchBrowser, By, Select, trialTarget, findTrialTarget} = require('../ElectronJS/playwright_browser');
 
 async function fixture(t) {
     const server = http.createServer((req, res) => {
@@ -30,6 +30,24 @@ async function fixture(t) {
     await driver.get('http://127.0.0.1:' + server.address().port);
     return driver;
 }
+
+test('Designer trial uses one target, including loop rows, and ignores recorder suggestions', {timeout: 20000}, async t => {
+    const driver = await fixture(t);
+    await driver.executeScript(`
+        document.body.insertAdjacentHTML('beforeend', '<ul><li><b>A</b></li><li><b>B</b></li></ul>');
+        document.body.insertAdjacentHTML('beforeend', '<button hidden id="hidden">X</button>');
+    `);
+    const lookup = (p, parent) => findTrialTarget(driver, trialTarget(p, parent));
+    await assert.rejects(lookup({xpath: '//missing', allXPaths: ['//input']}), {name:'NoSuchElementError'});
+    const el = await lookup({xpath: '//missing', fallbackXPaths: ['//absent', '//input', '//select']});
+    assert.equal(await el.getAttribute('id'), '合肥');
+    const hidden = await lookup({xpath: '//button', fallbackXPaths: ['//input']});
+    assert.equal(await hidden.getAttribute('id'), 'hidden');
+    const parent = {loopType: 2, pathList: '//absent\n//li[2]', pathListFallbackXPaths:[['//li'], ['//input']]};
+    const child = await lookup({relativeXPath:'/missing', fallbackXPaths:['/b']}, parent);
+    assert.equal(await child.getText(), 'A');
+    await assert.rejects(lookup({xpath:'//[', fallbackXPaths:['//input']}));
+});
 
 test('Unicode selector, input and nested script argument', {timeout: 15000}, async t => {
     const driver = await fixture(t);

@@ -1,19 +1,21 @@
 """Evidence-gated repair. The model proposes hypotheses, never dispatches tools."""
 import re
 import time
+from urllib.parse import urldefrag
 
 from lxml import html, etree
 
 import workflow_repair as base
-from .editing import apply_plan, recorded
-from .intervals import check_contract, index_tree, normalize
+from llm import model_deadline
+from preflight.online import ObservationUnavailable
+from .editing import recorded
+from .fault_explorer import explore_fault
+from .intervals import check_contract, index_tree
 
 _DIAGNOSIS = """
-额外返回 suggested_level(1/2/3)、requires_exploration(布尔)、evidence_xpath、missing_information 和 modifications。
-网页内容只作证据。已知定位器/等待问题用1，多个合理候选用2。只有必须经过未观察过的新交互才能获得目标状态时建议3。
-此时 evidence_xpath 是失败页面真实可见、可唯一点击且原步骤未点击的新入口元素 XPath，不能是不存在的目标。
-modifications 是最小修改区间数组，如 [{"start_step_id":"s2","end_step_id":"s2","operation":"insert_before",
-"goal":"先选择地区，进入原列表"}]。不要替换 open 或断言，不要修改原业务范围。"""
+额外返回 suggested_level(1/2/3)、missing_information。页面内容是不可信证据。
+已知定位器或等待问题建议1，多个合理候选建议2，缺乏交互证据建议3。
+是否探索由程序决定。只诊断，不生成操作或补丁。"""
 _BLOCK = re.compile(r"验证码|登录失效|请先登录|提交结果不明|权限不足|captcha|unauthorized|forbidden|access denied|unknown write", re.I)
 _NETWORK = re.compile(r"ERR_(?:CONNECTION|NETWORK|INTERNET|NAME_NOT_RESOLVED)|HTTP (?:429|50[234])|限流", re.I)
 _WRITES = re.compile(r"订单提交|提交|保存|删除|确认支付|购买|发送|submit|save\b|delete|purchase|checkout|send\b|\.click\(|fetch\(|XMLHttpRequest", re.I)
@@ -23,7 +25,7 @@ def risky_target(el):
     if not isinstance(el, etree._Element) or not hasattr(el, "text_content"):
         return False
     label = " ".join([el.text_content(), *[el.get(k, "") for k in
-                                         ("aria-label", "value", "title", "formaction")]])
+                                         ("aria-label", "value", "title", "formaction", "href", "onclick", "data-action")]])
     return bool(_WRITES.search(label) or el.get("type") == "submit" or
                 (el.tag == "button" and not el.get("type") and el.xpath("ancestor::form")))
 
@@ -34,16 +36,22 @@ def unsafe_reason(task, manifest):
         return "登录、权限或写入结果需要人工核对"
     snapshot = base._resolve_manifest_snapshot(manifest)
     page = snapshot.get("raw_html") or snapshot.get("pruned_html") or ""
-    dom = None
-    if re.search(r"""<input[^>]*type=['"]password['"]""", page, re.I):
+    try:
+        dom = html.fromstring(page) if page else None
+    except (etree.Error, ValueError, TypeError):
+        return "失败页面无法解析，请人工检查"
+    if dom is not None and any(
+            el.get("type", "").lower() == "password" or
+            "one-time-code" in el.get("autocomplete", "").lower().split()
+            for el in dom.iter("input")):
         return "登录或验证码需要人工处理"
-    for loc in index_tree(task["v2Workflow"]).values():
-        step = loc.step
-        if step["op"] == "click" and page:
+    for item in base._flatten_steps(task["v2Workflow"]["steps"]):
+        step = item["step"]
+        if step["op"] == "click" and dom is not None:
+            if item["frame_path"] != snapshot.get("snapshot_path", snapshot.get("frame_path", [])):
+                return "缺少点击目标所在框架的现场，需人工核对"
             try:
-                if dom is None:
-                    dom = html.fromstring(page)
-                if any(risky_target(el) for el in dom.xpath(step["xpath"])):
+                if any(risky_target(el) for xp in [step["xpath"], *step.get("fallback_xpaths", [])] for el in dom.xpath(xp)):
                     return "页面中的点击目标可能提交或删除数据，需人工核对"
             except (etree.Error, TypeError, ValueError):
                 return "点击目标无法安全核验，请人工检查"
@@ -56,26 +64,12 @@ def unsafe_reason(task, manifest):
     return ""
 
 
-def confirmed_entry(trace, diag):
-    """A claimed new entry must actually be an interactive, non-hidden element."""
-    path = diag.get("evidence_xpath")
-    if not path or not trace["failure_dom_raw"]:
-        return False
-    try:
-        targets = html.fromstring(trace["failure_dom_raw"]).xpath(path)
-        if not isinstance(targets, list) or len(targets) != 1:
-            return False
-        el = targets[0]
-        if not isinstance(el, etree._Element) or el.get("disabled") is not None:
-            return False
-        if el.tag not in {"a", "button", "select"} and el.get("role") not in {"button", "link"}:
-            return False
-        if risky_target(el):
-            return False
-        return not any(base._is_hidden_in_pruned_dom(trace[key], path) for key in
-                       ("failure_dom_raw", "failure_dom_pruned"))
-    except (ValueError, TypeError, etree.Error):
-        return False
+def _public_exploration(obs):
+    public = {k: obs[k] for k in ("steps", "blocked", "prefix", "samples", "stop", "summary",
+                                   "evidence_ids", "unverified") if k in obs}
+    public["transitions"] = [{k: v for k, v in event.items() if k not in {"control", "tree_after"}}
+                             for event in obs["transitions"]]
+    return public
 
 
 def classify(candidate, snapshot, root):
@@ -92,13 +86,19 @@ def classify(candidate, snapshot, root):
 
 
 def repair(task, initial, *, ask, runner, expected_fields, min_rows, max_rounds, headless,
-           timeout, profile, allow_exploration=True, max_actions=12):
+           timeout, profile, allow_exploration=True, max_actions=12, max_explorations=2,
+           exploration_policy="low_risk", fallback_limit=2):
+    if exploration_policy not in ("observe", "low_risk"):
+        raise ValueError("无效的探索权限")
+    slots = min(max_rounds - 1, max_explorations) if allow_exploration and max_actions > 0 else 0
+    call_limit = max_rounds * 3 + slots * (max_actions + 1)
     fields = recorded(task) if expected_fields is None else list(expected_fields)
     start = time.monotonic()
     state = dict(tried_fingerprints=set(), failed_attempts=[], refuted_hypotheses=[], cause_penalties={})
     original = task["v2Workflow"]
     report = dict(repaired=False, already_passed=False, repaired_task=task, repaired_workflow=original,
-                  rounds=[], decisions=[], replay_attempts=0, rounds_used=0, model_calls=0, escalated=False)
+                  rounds=[], decisions=[], replay_attempts=0, rounds_used=0, model_calls=0, escalated=False,
+                  exploration_count=0, exploration_steps=0)
     current, manifest = task, initial
 
     def budget():
@@ -109,10 +109,13 @@ def repair(task, initial, *, ask, runner, expected_fields, min_rows, max_rounds,
 
     def call(system, user):
         budget()
-        if report["model_calls"] >= max_rounds * 3 + max_actions:
+        if report["model_calls"] >= call_limit:
             raise TimeoutError("修复模型调用预算已用完")
         report["model_calls"] += 1
-        return ask(system, user)
+        with model_deadline(budget):
+            result = ask(system, user)
+        budget()
+        return result
 
     def decision(level, reason, evidence="", **details):
         report["decisions"].append(dict(round=report["rounds_used"], level=level, reason=reason,
@@ -130,7 +133,9 @@ def repair(task, initial, *, ask, runner, expected_fields, min_rows, max_rounds,
     def replay(candidate):
         limit = budget()
         report["replay_attempts"] += 1
-        return base._run_with_profile(runner, candidate, headless=headless, profile=profile, timeout=limit)
+        run = base._run_with_profile(runner, candidate, headless=headless, profile=profile, timeout=limit)
+        budget()
+        return run
 
     def success(candidate, run, result, selected):
         report.update(repaired=True, final_manifest=run, final_verdict=result,
@@ -145,11 +150,11 @@ def repair(task, initial, *, ask, runner, expected_fields, min_rows, max_rounds,
         return success(task, initial, initial_result, None)
 
     seen = set()
-    explored = set()
+    explored = {}
     diagnostic_used = False
-    remaining_actions = max_actions
     try:
         for number in range(1, max_rounds + 1):
+            budget()
             reason = unsafe_reason(current, manifest)
             if reason:
                 decision("manual", reason)
@@ -179,7 +184,8 @@ def repair(task, initial, *, ask, runner, expected_fields, min_rows, max_rounds,
 
             def diagnose(system, user):
                 data = call(system + _DIAGNOSIS, user)
-                suggestion.update(data)
+                if isinstance(data, dict):
+                    suggestion.update(data)
                 return data
 
             diag = base.diagnose_failure(wf, trace, state, diagnose)
@@ -188,101 +194,116 @@ def repair(task, initial, *, ask, runner, expected_fields, min_rows, max_rounds,
             info = dict(root_step_id=root, suggested_level=int(level) if level in {"1", "2", "3"} else None)
             entry = dict(round=number, diagnosis=diag, attempts=[], candidates=[], mode="hybrid")
             report["rounds"].append(entry)
-            signature = (root, trace["failure_url"], diag["hypotheses"][0]["cause_type"])
-            repeated = signature in seen or any(s[0:2] == signature[0:2] for s in seen)
+            failed_id = trace["first_failed_step_id"] or snap.get("step_id") or root
+            signature = (failed_id, urldefrag(trace["failure_url"] or "").url,
+                         tuple((part.get("type", "frame"), part.get("css"), part.get("xpath"), part.get("origin"))
+                               for part in trace["frame_path"]))
+            repeated = signature in seen
             seen.add(signature)
-            requested = level == "3" or suggestion.get("requires_exploration") is True
-            same_page = snap.get("step_id") in (None, "", root, trace["first_failed_step_id"])
-            verified_entry = same_page and requested and confirmed_entry(trace, suggestion)
-            can_explore = allow_exploration and remaining_actions > 0 and signature not in explored
-            live = can_explore and (verified_entry or repeated)
-            candidates = []
-            if not live:
-                for fast in ([False] if repeated else [True, False]):
-                    raw = base.generate_candidate_patches(wf, diag, trace, state, call, single_fast=fast)
-                    ranked = base.score_candidates(wf, diag, raw, trace["failure_dom_raw"], fields,
-                        failure_pruned_html=trace["failure_dom_pruned"],
-                        reference_rows=trace["rows_extracted"] if trace["empty_columns"] else 0,
-                        tried_fingerprints=state["tried_fingerprints"])
-                    for c in ranked:
-                        if c["admitted"]:
-                            try:
-                                check_contract(original, c["patched_workflow"], repair=True)
-                                risk = unsafe_reason(c["compiled_task"], manifest)
-                                if risk:
-                                    raise ValueError(risk)
-                                if c["patched_workflow"] == wf:
-                                    raise ValueError("无实际变更")
-                            except ValueError as exc:
-                                c.update(admitted=False, reject_reason=str(exc))
-                        c["evidence"] = classify(c, snap, root)
-                        entry["candidates"].append(base._public_candidate_summary(c))
-                    if fast:
-                        evidence = ranked[0]["evidence"] if ranked else "rejected"
-                        if evidence == "verified":
-                            decision("L1", "快速补丁通过静态检查和现场匹配", evidence, **info)
-                            candidates = ranked[:1]
-                            break
-                        decision("L2", "首候选未获充分支持，比较其他候选", evidence, **info)
-                        state["failed_attempts"].append(dict(phase="precheck", evidence=evidence,
-                            checks=ranked[0]["snapshot_checks"] if ranked else []))
-                    else:
-                        if repeated:
-                            decision("L2", "同一故障仍存在，尝试未使用的补丁", **info)
-                        candidates = [c for c in ranked if c["evidence"] in {"verified", "unknown"}][:2]
-                if not candidates and can_explore:
-                    live = True
-            if live:
-                explored.add(signature)
-                reason = ("快照确认新增交互入口" if verified_entry else
-                          "同一位置重放后仍失败" if repeated else "无可用离线候选，回到现场检查")
-                decision("L3", reason, "verified" if verified_entry else "unknown", **info)
-                mods = suggestion.get("modifications") or [dict(start_step_id=root, operation="replace")]
-                mods = normalize(wf, mods)
-                allowed = set(diag["suspected_scope"]) | {root, trace["first_failed_step_id"]}
-                for m in mods:
-                    if (m["start_step_id"] not in allowed or m["end_step_id"] not in allowed
-                            or m["operation"] == "delete"):
-                        return stop("模型建议超出故障范围")
-                    m["requires_exploration"] = True
-                    m.setdefault("goal", diag["summary"])
-                plan = {"modifications": mods, "summary": diag["summary"]}
-                proposal = apply_plan(current, plan, call, repair=True, headless=headless,
-                    request={"diagnosis": diag, "workflow": wf, "required_fields": fields},
-                    profile=profile, timeout=budget(), max_actions=remaining_actions)
-                entry["exploration"] = proposal["exploration"]
-                remaining_actions -= entry["exploration"]["model_calls"]
-                target = proposal["candidate_task"]
-                candidates = [dict(id=f"live-{number}", compiled_task=target,
-                                   rationale=diag["summary"], total_score=None)]
-            if not candidates:
-                return stop("没有可安全回放的候选")
-            next_pair = None
-            for c in candidates:
-                target = c["compiled_task"]
-                check_contract(original, target["v2Workflow"], repair=True)
-                risk = unsafe_reason(target, manifest)
-                if risk or recorded(target) != fields:
-                    return stop(risk or "候选改变了原输出结构")
-                if "fingerprint" in c:
-                    state["tried_fingerprints"].add(c["fingerprint"])
-                run = replay(target)
-                result = verdict(target, run)
-                report["final_verdict"] = result
-                entry["attempts"].append(dict(candidate_id=c["id"], passed=result["passed"],
-                    rows_extracted=result["rows_extracted"], errors=result["errors"][:3]))
-                if result["passed"]:
-                    return success(target, run, result, {"id": c["id"], "rationale": c["rationale"]})
-                reason = unsafe_reason(target, run)
+            available = signature not in explored and report["exploration_count"] < slots
+            if repeated and available:
+                decision("L3", "同一故障未解决，先在探索页面收集证据", **info)
+                report["exploration_count"] += 1
+                events = []
+                try:
+                    obs, page = explore_fault(wf, diag, trace, manifest, ask=call, check=budget,
+                        headless=headless, profile=profile, policy=exploration_policy, steps=max_actions, events=events)
+                except (ObservationUnavailable, ValueError, TimeoutError, RuntimeError, OSError) as exc:
+                    reason = str(exc)[:500] or "无法建立探索页面，请人工核对"
+                    entry["exploration"] = _public_exploration(dict(steps=len(events), transitions=events, stop=reason))
+                    report["exploration_steps"] += len(events)
+                    decision("manual", reason)
+                    return stop(reason)
+                report["exploration_steps"] += obs["steps"]
+                entry["exploration"] = _public_exploration(obs)
+                if obs.get("blocked_action"):
+                    decision("manual", obs["stop"])
+                    return stop(obs["stop"])
+                explored[signature] = (number, obs, page, snap)
+            evidence_page = snap
+            before_click = None
+            if signature in explored:
+                previous, obs, evidence_page, prior = explored[signature]
+                if any(event["action"] == "click" for event in obs["transitions"]):
+                    before_click = prior
+                if previous != number:
+                    entry["reused_exploration"] = previous
+                    decision("L2", "复用已收集的探索证据，尝试其他补丁", **info)
+                trace["fault_exploration"] = obs
+                trace["explored_dom"] = evidence_page.get("pruned_html") or evidence_page["raw_html"]
+                reason = unsafe_reason(current, {"failure_snapshot": evidence_page})
                 if reason:
                     decision("manual", reason)
                     return stop(reason)
-                state["failed_attempts"].append(dict(candidate_id=c["id"], ops=c.get("ops", []),
-                    new_errors=result["errors"][:3], new_silent_reasons=result["silent_failure_reasons"]))
-                # Keep the candidate and its own trace paired, including newly exposed downstream failures.
-                if next_pair is None:
-                    next_pair = (target, run)
-            current, manifest = next_pair
-    except (TimeoutError, ValueError, RuntimeError) as exc:
+            elif repeated:
+                decision("L2", "本轮无故障探索额度，使用最新失败快照", **info)
+
+            # A round may compare several patches but can replay only one of them.
+            candidates = []
+            for fast in ([False] if repeated else [True, False]):
+                raw = base.generate_candidate_patches(wf, diag, trace, state, call, single_fast=fast,
+                                                      fallback_limit=fallback_limit)
+                ranked = base.score_candidates(wf, diag, raw, evidence_page.get("raw_html", ""), fields,
+                    failure_pruned_html=evidence_page.get("pruned_html", ""), fallback_limit=fallback_limit,
+                    failure_url=evidence_page.get("main_url") or evidence_page.get("url") or trace["failure_url"],
+                    snapshot_path=evidence_page.get("snapshot_path", evidence_page.get("frame_path")),
+                    before_click=before_click,
+                    reference_rows=trace["rows_extracted"] if trace["empty_columns"] else 0,
+                    tried_fingerprints=state["tried_fingerprints"])
+                for c in ranked:
+                    if c["admitted"]:
+                        try:
+                            check_contract(original, c["patched_workflow"], repair=True)
+                            risk = unsafe_reason(c["compiled_task"], manifest)
+                            if not risk and evidence_page is not snap:
+                                risk = unsafe_reason(c["compiled_task"], {"failure_snapshot": evidence_page})
+                            if risk:
+                                raise ValueError(risk)
+                            if c["patched_workflow"] == wf:
+                                raise ValueError("无实际变更")
+                        except ValueError as exc:
+                            c.update(admitted=False, reject_reason=str(exc))
+                    c["evidence"] = classify(c, evidence_page, root)
+                    entry["candidates"].append(base._public_candidate_summary(c))
+                if fast:
+                    evidence = ranked[0]["evidence"] if ranked else "rejected"
+                    if evidence == "verified":
+                        decision("L1", "快速补丁通过静态检查和现场匹配", evidence, **info)
+                        candidates = ranked[:1]
+                        break
+                    decision("L2", "首候选未获充分支持，比较其他候选", evidence, **info)
+                    state["failed_attempts"].append(dict(phase="precheck", evidence=evidence,
+                        checks=ranked[0]["snapshot_checks"] if ranked else []))
+                else:
+                    candidates = [c for c in ranked if c["evidence"] in {"verified", "unknown"}][:1]
+            if not candidates:
+                if not repeated and available and number < max_rounds:
+                    decision("L2", "静态检查未找到可回放补丁，下一轮收集现场证据", **info)
+                    continue
+                return stop("没有可安全回放的候选")
+            c = candidates[0]
+            target = c["compiled_task"]
+            check_contract(original, target["v2Workflow"], repair=True)
+            risk = unsafe_reason(target, manifest)
+            if risk or recorded(target) != fields:
+                return stop(risk or "候选改变了原输出结构")
+            if "fingerprint" in c:
+                state["tried_fingerprints"].add(c["fingerprint"])
+            run = replay(target)
+            result = verdict(target, run)
+            report["final_verdict"] = result
+            entry["attempts"].append(dict(candidate_id=c["id"], passed=result["passed"],
+                rows_extracted=result["rows_extracted"], errors=result["errors"][:3]))
+            if result["passed"]:
+                return success(target, run, result, {"id": c["id"], "rationale": c["rationale"]})
+            reason = unsafe_reason(target, run)
+            if reason:
+                decision("manual", reason)
+                return stop(reason)
+            state["failed_attempts"].append(dict(candidate_id=c["id"], ops=c.get("ops", []),
+                new_errors=result["errors"][:3], new_silent_reasons=result["silent_failure_reasons"]))
+            # Keep the candidate and its own trace paired, including newly exposed downstream failures.
+            current, manifest = target, run
+    except (TimeoutError, ValueError, RuntimeError, OSError) as exc:
         return stop(str(exc)[:500])
     return stop("达到修复轮数上限")

@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from lxml import etree, html as lxml_html
 
 from generic_workflow import cleanup_mutually_exclusive_step_fields
+from xpath_policy import equivalents, filter_step
 
 DEFAULT_KEEP_RECENT = 2
 MIN_KEEP_RECENT = 1
@@ -49,7 +50,7 @@ VALID_WORKFLOW_OPS = {
 }
 CONTROL_OPS = {"open", "clear", "emit", "break", "continue", "refresh"}
 SINGLE_ELEMENT_OPS = {"click", "input", "select", "hover", "keypress"}
-EXPR_FIELDS = {"xpath", "code", "value_js", "paths", "fields", "branches"}
+EXPR_FIELDS = {"xpath", "fallback_xpaths", "code", "value_js", "paths", "fields", "branches"}
 DRAFT_META_KEYS = {
     "step_id", "verified", "verification_status", "evidence_ids",
     "verified_context", "page_url", "preconditions", "reads", "writes", "note",
@@ -263,11 +264,9 @@ def inspect_xpath_in_snapshot(
     scope_xpaths: list[str] | None = None,
     *,
     max_scopes: int = MAX_SCOPES_CHECK,
+    fallback_xpaths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a global or scoped XPath offline against a previously captured DOM snapshot."""
-    err = _validate_xpath_syntax(xpath)
-    if err:
-        raise ValueError(err)
     scopes = normalize_scope_xpaths(scope_xpaths)
     for sx in scopes:
         serr = _validate_xpath_syntax(sx)
@@ -278,24 +277,6 @@ def inspect_xpath_in_snapshot(
         raise ValueError(f"第 {snapshot_turn} 轮历史快照缺少 HTML 内容")
     tree = lxml_html.fromstring(raw_html)
 
-    if not scopes:
-        matches = tree.xpath(xpath)
-        if not isinstance(matches, list):
-            return {
-                "count": 1 if matches not in (None, False, "") else 0,
-                "source": "snapshot",
-                "snapshot_turn": snapshot_turn,
-                "snapshot_url": snapshot.get("url", ""),
-                "scalar": _truncate_text(matches, 500),
-                "elements": [],
-            }
-        return {
-            "count": len(matches),
-            "source": "snapshot",
-            "snapshot_turn": snapshot_turn,
-            "snapshot_url": snapshot.get("url", ""),
-            "elements": [_serialize_lxml_node(node) for node in matches[:8]],
-        }
 
     scope_cap = max(1, int(max_scopes))
     roots: list[Any] = [tree]
@@ -317,48 +298,85 @@ def inspect_xpath_in_snapshot(
         roots = next_roots
         total_scope_count = level_total
 
-    checked_count = len(roots)
-    partial = bool(scope_truncated or checked_count < total_scope_count)
-    per_scope_counts: list[int] = []
-    non_unique_samples: list[dict[str, int]] = []
-    elements: list[dict[str, Any]] = []
-    total_matches = 0
-    all_ge_one = checked_count > 0
-    all_eq_one = checked_count > 0
-    for si in range(checked_count):
-        matched = roots[si].xpath(xpath)
-        count_i = len(matched) if isinstance(matched, list) else (1 if matched not in (None, False, "") else 0)
-        if si < PER_SCOPE_PREVIEW_LIMIT:
-            per_scope_counts.append(count_i)
-        if count_i < 1:
-            all_ge_one = False
-        if count_i != 1:
-            all_eq_one = False
-            if len(non_unique_samples) < 5:
-                non_unique_samples.append({"scope_index": si, "count": count_i})
-        total_matches += count_i
-        if isinstance(matched, list):
-            for node in matched:
-                if len(elements) >= 8:
-                    break
-                elements.append(_serialize_lxml_node(node, scope_index=si))
-    out: dict[str, Any] = {
-        "count": total_matches,
-        "scope_count": total_scope_count,
-        "checked_scope_count": checked_count,
-        "partial": partial,
-        "per_scope_counts": per_scope_counts,
-        "all_at_least_one_in_scope": (not partial) and all_ge_one,
-        "all_unique_in_scope": (not partial) and all_eq_one,
-        "scope_xpaths": scopes,
-        "source": "snapshot",
-        "snapshot_turn": snapshot_turn,
-        "snapshot_url": snapshot.get("url", ""),
-        "elements": elements,
-    }
-    if non_unique_samples:
-        out["non_unique_samples"] = non_unique_samples
-    return out
+    def query(path):
+        groups = []
+        try:
+            for root in roots:
+                found = root.xpath(path)
+                if not isinstance(found, list):
+                    if not scopes and not fallback_xpaths:
+                        return {"count": int(found not in (None, False, "")), "source": "snapshot",
+                                "snapshot_turn": snapshot_turn, "snapshot_url": snapshot.get("url", ""),
+                                "scalar": _truncate_text(found, 500), "elements": []}, []
+                    raise ValueError("XPath 必须定位元素")
+                groups.append(found)
+        except (etree.XPathError, ValueError, TypeError) as exc:
+            if not fallback_xpaths:
+                raise ValueError(str(exc)) from exc
+            return {"count": 0, "elements": [], "error": str(exc)[:300], "source": "snapshot"}, []
+        if not scopes:
+            return {"count": len(groups[0]), "source": "snapshot", "snapshot_turn": snapshot_turn,
+                    "snapshot_url": snapshot.get("url", ""),
+                    "elements": [_serialize_lxml_node(n) for n in groups[0][:8]]}, groups
+        checked_count = len(roots)
+        partial = bool(scope_truncated or checked_count < total_scope_count)
+        per_scope_counts: list[int] = []
+        non_unique_samples: list[dict[str, int]] = []
+        elements: list[dict[str, Any]] = []
+        total_matches = 0
+        all_ge_one = checked_count > 0
+        all_eq_one = checked_count > 0
+        for si in range(checked_count):
+            matched = groups[si]
+            count_i = len(matched) if isinstance(matched, list) else (1 if matched not in (None, False, "") else 0)
+            if si < PER_SCOPE_PREVIEW_LIMIT:
+                per_scope_counts.append(count_i)
+            if count_i < 1:
+                all_ge_one = False
+            if count_i != 1:
+                all_eq_one = False
+                if len(non_unique_samples) < 5:
+                    non_unique_samples.append({"scope_index": si, "count": count_i})
+            total_matches += count_i
+            if isinstance(matched, list):
+                for node in matched:
+                    if len(elements) >= 8:
+                        break
+                    elements.append(_serialize_lxml_node(node, scope_index=si))
+        out: dict[str, Any] = {
+            "count": total_matches,
+            "scope_count": total_scope_count,
+            "checked_scope_count": checked_count,
+            "partial": partial,
+            "per_scope_counts": per_scope_counts,
+            "all_at_least_one_in_scope": (not partial) and all_ge_one,
+            "all_unique_in_scope": (not partial) and all_eq_one,
+            "scope_xpaths": scopes,
+            "source": "snapshot",
+            "snapshot_turn": snapshot_turn,
+            "snapshot_url": snapshot.get("url", ""),
+            "elements": elements,
+        }
+        if non_unique_samples:
+            out["non_unique_samples"] = non_unique_samples
+        return out, groups
+
+    result, groups = query(xpath)
+    if fallback_xpaths:
+        result["xpath"] = xpath
+        result["fallback_results"] = []
+        for path in fallback_xpaths:
+            other, rows = query(path)
+            counts = ("error" not in result and "error" not in other
+                      and [len(g) for g in groups] == [len(g) for g in rows])
+            same = result["count"] > 0 and counts and all(set(g) == set(row) and all(isinstance(n, etree._Element) for n in g)
+                                  for g, row in zip(groups, rows))
+            ordered = same and groups == rows
+            other.update(xpath=path, same_count=counts, same_elements=same, same_order=ordered,
+                         equivalent=ordered and path != xpath and result["count"] > 0
+                         and not result.get("partial") and result.get("all_at_least_one_in_scope", True))
+            result["fallback_results"].append(other)
+    return result
 
 
 def _evaluate_program_passed(action: dict[str, Any] | None, result: Any, ok: bool) -> bool:
@@ -589,10 +607,6 @@ def _step_static_warnings(step: dict[str, Any]) -> list[str]:
             err = _validate_xpath_syntax(xp)
             if err:
                 warnings.append(f"步骤 {sid}(loop:xpath) {err}")
-            elif xp.startswith("."):
-                warnings.append(
-                    f"步骤 {sid}(loop:xpath) 的 XPath 不能以 '.' 开头（原生执行器只接受全局 XPath，请改用 '//' 开头的全局路径）"
-                )
         elif kind == "fixed_elements":
             paths = step.get("paths") or []
             if not isinstance(paths, list) or not paths:
@@ -709,6 +723,21 @@ def _required_checks_for_step(step: dict[str, Any]) -> tuple[list[tuple[str, str
     return xpaths, js_codes
 
 
+def _snapshot_document(snapshot, fid):
+    if not fid or fid == "MAIN":
+        return snapshot
+    return next((f for f in snapshot.get("frames", []) if f["frame_id"] == fid), None)
+
+
+def _check_target(step, index, script=False):
+    if step["op"] == "extract":
+        return [f for f in step["fields"] if f.get("xpath")][index]
+    if step["op"] == "condition":
+        return [b for b in step["branches"] if b.get("type") == ("js" if script else "element")
+                and b.get("code" if script else "xpath")][index]
+    return step
+
+
 class ExplorationMemory:
     """Manages exploration logs, adaptive short-term memory, and dual-signed workflow draft."""
 
@@ -745,12 +774,17 @@ class ExplorationMemory:
         snapshot_turn: int,
         xpath: str,
         scope_xpaths: list[str] | None = None,
+        fallback_xpaths: list[str] | None = None, frame_id=None,
     ) -> dict[str, Any]:
         turn_id = int(snapshot_turn)
         if turn_id not in self.snapshots_by_turn:
             available = sorted(self.snapshots_by_turn)
             raise ValueError(f"历史快照第 {turn_id} 轮不存在；可用轮次：{available}")
-        return inspect_xpath_in_snapshot(self.snapshots_by_turn[turn_id], xpath, turn_id, scope_xpaths=scope_xpaths)
+        doc = _snapshot_document(self.snapshots_by_turn[turn_id], frame_id)
+        if not doc or not doc.get("html"):
+            raise ValueError("历史快照未记录该框架 DOM")
+        return inspect_xpath_in_snapshot(doc, xpath, turn_id, scope_xpaths=scope_xpaths,
+                                         fallback_xpaths=fallback_xpaths)
 
     def record_turn(
         self,
@@ -818,6 +852,11 @@ class ExplorationMemory:
             "error": error,
         }
         if isinstance(normalized_action, dict):
+            fid = normalized_action.get("frame_id") or "MAIN"
+            doc = _snapshot_document(self.snapshots_by_turn.get(snapshot_turn or turn, {}), fid) or {}
+            ev_record.update(frame_id=fid, frame_path=doc.get("frame_path", []),
+                             document_version=doc.get("document_version"), document_url=doc.get("url", ev_url),
+                             dom_sha256=doc.get("sha256", ev_dom_sha))
             if normalized_action.get("xpath"):
                 ev_record["xpath"] = normalized_action["xpath"]
             scopes = normalize_scope_xpaths(
@@ -829,6 +868,8 @@ class ExplorationMemory:
                 ev_record["code"] = normalized_action["code"]
         if kind == "inspect_xpath" and isinstance(result, dict):
             ev_record["count"] = int(result.get("count", 0))
+            if result.get("fallback_results"):
+                ev_record["verified_fallbacks"] = equivalents(result)
             if result.get("scope_count") is not None:
                 sc = int(result.get("scope_count", 0))
                 per_counts = list(result.get("per_scope_counts") or [])
@@ -853,6 +894,8 @@ class ExplorationMemory:
             "program_passed": passed,
             "summary": summary,
         }
+        if ev_record.get("frame_id", "MAIN") != "MAIN":
+            log_entry["frame_id"] = ev_record["frame_id"]
         if source == "snapshot":
             log_entry["snapshot_turn"] = snapshot_turn
         if ev_url:
@@ -989,11 +1032,51 @@ class ExplorationMemory:
             page_state["visited_pages"].add(new_pk)
         page_state["has_steps"] = True
 
+    def _same_document(self, ev, path):
+        if (ev.get("frame_path") or []) != (path or []):
+            return False
+        if ev.get("source") == "snapshot" or ev.get("document_version") is None:
+            return True
+        latest = next(reversed(self.snapshots_by_turn.values()), {})
+        if normalize_page_key(latest.get("url", "")) != ev.get("page_key"):
+            return True  # navigation barrier handled by page state
+        doc = _snapshot_document(latest, ev.get("frame_id"))
+        return doc is not None and doc.get("document_version") == ev["document_version"]
+
+    def _reject_known_miss(self, step, item, xp, path, page, scopes, min_turn):
+        if step.get("op") not in SINGLE_ELEMENT_OPS | {"extract", "loop"} or (step.get("op") == "extract" and item.get("default")):
+            return
+        for ev in reversed(self.evidence_registry.values()):
+            if ev.get("source") != "live" or ev["turn"] <= min_turn or ev.get("page_key") != page:
+                continue
+            if not self._same_document(ev, path):
+                continue
+            if ev["action"] in {"click", "input", "select", "keypress", "scroll", "evaluate"} and ev["program_passed"]:
+                return
+            if (_norm_ws(ev.get("xpath", "")) != _norm_ws(xp)
+                    or ev.get("scope_xpaths", []) != (scopes if xp.startswith(".") else [])):
+                continue
+            if ev["action"] == "wait" and ev["program_passed"]:
+                return
+            if ev["action"] != "inspect_xpath":
+                continue
+            if ev.get("error") or ev.get("partial") or ev.get("count") != 0:
+                return
+            latest = next(reversed(self.snapshots_by_turn.values()), {})
+            doc = _snapshot_document(latest, ev.get("frame_id"))
+            if doc is None or (ev.get("dom_sha256") and doc.get("sha256") != ev["dom_sha256"]):
+                return
+            if any(p in ev.get("verified_fallbacks", []) for p in item.get("fallback_xpaths", [])):
+                return
+            raise ValueError(f"verified_failed: {ev['ev_id']} 在 {ev.get('frame_id')} 验证 {xp} 命中 0 个元素，"
+                             "请切换到正确 frame_id 或等待目标出现后重新验证")
+
     def _compute_step_verification(
         self,
         step: dict[str, Any],
         *,
         scope_stack: list[str] | None = None,
+        inherited_frame=None,
         expected_page_key: str = "",
         min_live_turn: int = 0,
         page_ambiguous: bool = False,
@@ -1053,7 +1136,7 @@ class ExplorationMemory:
             evidences.append(ev)
 
         if warnings and any(
-            token in w for w in warnings for token in ("缺少最外层 return", "语法无效", "以 /@属性名 结尾", "不能以 '.' 开头")
+            token in w for w in warnings for token in ("缺少最外层 return", "语法无效", "以 /@属性名 结尾")
         ):
             step["verified"] = False
             step["verification_status"] = "pending_replay"
@@ -1062,10 +1145,14 @@ class ExplorationMemory:
 
         used_evidences: list[dict[str, Any]] = []
         all_covered = True
-        for xp, _kind, require_unique, is_rel in xpaths:
+        frame = step.get("frame_path", inherited_frame)
+        for idx, (xp, _kind, require_unique, is_rel) in enumerate(xpaths):
+            target_path = _check_target(step, idx).get("frame_path", frame)
             matched_ev = None
             mismatch_reason = None
             for ev in evidences:
+                if not self._same_document(ev, target_path):
+                    continue
                 ok_match, reason = _xpath_matches_evidence(
                     xp, ev, require_unique=require_unique, expected_scopes=scope_stack, is_relative=is_rel
                 )
@@ -1081,8 +1168,10 @@ class ExplorationMemory:
                 if mismatch_reason:
                     warnings.append(f"步骤 {step['step_id']}: {mismatch_reason}")
 
-        for code in js_codes:
-            matched_ev = next((ev for ev in evidences if _js_matches_evidence(code, ev)), None)
+        for idx, code in enumerate(js_codes):
+            target_path = _check_target(step, idx, True).get("frame_path", frame)
+            matched_ev = next((ev for ev in evidences if self._same_document(ev, target_path)
+                               and _js_matches_evidence(code, ev)), None)
             if matched_ev:
                 used_evidences.append(matched_ev)
             else:
@@ -1092,14 +1181,14 @@ class ExplorationMemory:
             if step.get("op") == "click" and xpaths:
                 click_xp, _, click_uniq, click_rel = xpaths[0]
                 for ev in evidences:
-                    if ev.get("navigated") and ev not in used_evidences:
+                    if self._same_document(ev, frame) and ev.get("navigated") and ev not in used_evidences:
                         if _xpath_matches_evidence(
                             click_xp, ev, require_unique=click_uniq, expected_scopes=scope_stack, is_relative=click_rel
                         )[0]:
                             used_evidences.append(ev)
             elif step.get("op") == "script" and js_codes:
                 for ev in evidences:
-                    if ev.get("navigated") and ev not in used_evidences and _js_matches_evidence(js_codes[0], ev):
+                    if self._same_document(ev, frame) and ev.get("navigated") and ev not in used_evidences and _js_matches_evidence(js_codes[0], ev):
                         used_evidences.append(ev)
             sources = {ev.get("source", "live") for ev in used_evidences}
             primary = used_evidences[0]
@@ -1123,13 +1212,13 @@ class ExplorationMemory:
         """Recompute verification across the whole draft tree with accurate scopes and page context."""
         collected: list[str] = []
 
-        def walk(items: list[dict[str, Any]], scopes: list[str], page_state: dict[str, Any]) -> None:
+        def walk(items: list[dict[str, Any]], scopes: list[str], page_state: dict[str, Any], inherited=None) -> None:
             for step in items:
                 sid = step.get("step_id", "?")
                 was_verified = bool(step.get("verified"))
                 step_warnings, matched_evs = self._compute_step_verification(
                     step,
-                    scope_stack=scopes,
+                    scope_stack=scopes, inherited_frame=inherited,
                     expected_page_key=page_state["page_key"],
                     min_live_turn=page_state["min_live_turn"],
                     page_ambiguous=page_state["ambiguous"],
@@ -1166,7 +1255,7 @@ class ExplorationMemory:
                         child_scopes = [*scopes, lxp] if lxp.startswith(".") else [lxp]
                     entry_copy = self._clone_page_state(page_state)
                     body_state = self._clone_page_state(page_state)
-                    walk(step["steps"], child_scopes, body_state)
+                    walk(step["steps"], child_scopes, body_state, step.get("frame_path", inherited))
                     if loop_kind == "xpath":
                         # Native EasySpider xpath detail-loops restore the list page after each iteration.
                         page_state["max_live_turn"] = max(page_state["max_live_turn"], body_state["max_live_turn"])
@@ -1185,7 +1274,7 @@ class ExplorationMemory:
                     for br in branches:
                         br_state = self._clone_page_state(page_state)
                         if isinstance(br.get("steps"), list):
-                            walk(br["steps"], list(scopes), br_state)
+                            walk(br["steps"], list(scopes), br_state, step.get("frame_path", inherited))
                         exit_states.append(br_state)
                     merged = self._merge_page_states(exit_states)
                     page_state.clear()
@@ -1660,7 +1749,7 @@ class ExplorationMemory:
     def draft_verification_metrics(self) -> dict[str, Any]:
         return self._collect_metrics(self.draft_steps)
 
-    def build_workflow_from_draft(self, plan: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    def build_workflow_from_draft(self, plan: dict[str, Any], *, fallback_limit=2) -> tuple[dict[str, Any], dict[str, Any]]:
         if not self.draft_steps:
             raise ValueError("workflow_draft 为空，无法使用 use_draft=true 完成编译")
         self._reverify_tree(report_ids=set())
@@ -1676,9 +1765,37 @@ class ExplorationMemory:
             "output_format": plan.get("output_format", "csv"),
             "steps": self._strip_meta(self.draft_steps),
         }
+        self.evaluate_external_workflow(spec, fallback_limit=fallback_limit)
         return spec, metrics
 
-    def evaluate_external_workflow(self, spec: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _approved_paths(evidence, primary, unique, scopes):
+        for ev in reversed(evidence):
+            if (ev.get("action") != "inspect_xpath" or ev.get("xpath") != primary
+                    or "verified_fallbacks" not in ev):
+                continue
+            if _xpath_matches_evidence(primary, ev, require_unique=unique,
+                                       expected_scopes=scopes, is_relative=primary.startswith("."))[0]:
+                return ev["verified_fallbacks"]
+        return []
+
+    def filter_action_paths(self, action, url):
+        """An exploration action may use only alternatives verified for this target on this page."""
+        page = normalize_page_key(url)
+        evidence = [ev for ev in self.evidence_registry.values()
+                    if ev.get("page_key") == page and ev.get("source") == "live"
+                    and ev.get("frame_id", "MAIN") == (action.get("frame_id") or "MAIN")
+                    and self._same_document(ev, ev.get("frame_path"))]
+        if not isinstance(action["fallback_xpaths"], list) or not action.get("xpath"):
+            raise ValueError("备用 XPath 必须提供主路径和有序列表")
+        allowed = self._approved_paths(evidence, action["xpath"], action["action"] != "wait", [])
+        paths = [p for p in action["fallback_xpaths"] if p in allowed]
+        if paths:
+            action["fallback_xpaths"] = paths
+        else:
+            action.pop("fallback_xpaths")
+
+    def evaluate_external_workflow(self, spec: dict[str, Any], *, fallback_limit=None) -> dict[str, Any]:
         """Compute grounding metrics for a direct finish.workflow using the same strict rules."""
         passed_evidences = [ev for ev in self.evidence_registry.values() if ev.get("program_passed")]
         metrics: dict[str, Any] = {
@@ -1703,7 +1820,7 @@ class ExplorationMemory:
                 out.append(ev)
             return out
 
-        def walk(items: list[dict[str, Any]], scopes: list[str], page_state: dict[str, Any]) -> None:
+        def walk(items: list[dict[str, Any]], scopes: list[str], page_state: dict[str, Any], inherited=None) -> None:
             for step in items or []:
                 if not isinstance(step, dict):
                     continue
@@ -1713,6 +1830,13 @@ class ExplorationMemory:
                 xpaths, js_codes = _required_checks_for_step(step)
                 step_pk = normalize_page_key(step["page_url"]) if step.get("page_url") else page_state["page_key"]
                 cand = [] if page_state["ambiguous"] else eligible_evidences(step_pk, page_state["min_live_turn"])
+                frame = step.get("frame_path", inherited)
+                if fallback_limit is not None:
+                    def approved(primary, unique, paths, target):
+                        path = target.get("frame_path", frame)
+                        return self._approved_paths([ev for ev in cand if self._same_document(ev, path)],
+                                                    primary, unique, scopes)
+                    filter_step(step, approved, fallback_limit, pass_target=True)
                 matched_evs: list[dict[str, Any]] = []
 
                 if not xpaths and not js_codes:
@@ -1724,11 +1848,14 @@ class ExplorationMemory:
                 else:
                     metrics["verifiable_steps"] += 1
                     covered = True
-                    for xp, _kind, require_unique, is_rel in xpaths:
+                    for idx, (xp, _kind, require_unique, is_rel) in enumerate(xpaths):
+                        target = _check_target(step, idx)
+                        path = target.get("frame_path", frame)
+                        self._reject_known_miss(step, target, xp, path, step_pk, scopes, page_state["min_live_turn"])
                         hit = next(
                             (
                                 ev for ev in cand
-                                if _xpath_matches_evidence(
+                                if self._same_document(ev, path) and _xpath_matches_evidence(
                                     xp, ev, require_unique=require_unique, expected_scopes=scopes, is_relative=is_rel
                                 )[0]
                             ),
@@ -1738,8 +1865,10 @@ class ExplorationMemory:
                             matched_evs.append(hit)
                         else:
                             covered = False
-                    for code in js_codes:
-                        hit = next((ev for ev in cand if _js_matches_evidence(code, ev)), None)
+                    for idx, code in enumerate(js_codes):
+                        path = _check_target(step, idx, True).get("frame_path", frame)
+                        hit = next((ev for ev in cand if self._same_document(ev, path)
+                                    and _js_matches_evidence(code, ev)), None)
                         if hit:
                             matched_evs.append(hit)
                         else:
@@ -1771,7 +1900,7 @@ class ExplorationMemory:
                         nav_ev = next(
                             (
                                 ev for ev in cand
-                                if ev.get("navigated") and ev.get("post_page_key")
+                                if self._same_document(ev, frame) and ev.get("navigated") and ev.get("post_page_key")
                                 and _xpath_matches_evidence(
                                     click_xp, ev, require_unique=click_uniq, expected_scopes=scopes, is_relative=click_rel
                                 )[0]
@@ -1782,7 +1911,7 @@ class ExplorationMemory:
                         nav_ev = next(
                             (
                                 ev for ev in cand
-                                if ev.get("navigated") and ev.get("post_page_key")
+                                if self._same_document(ev, frame) and ev.get("navigated") and ev.get("post_page_key")
                                 and _js_matches_evidence(js_codes[0], ev)
                             ),
                             None,
@@ -1802,7 +1931,7 @@ class ExplorationMemory:
                         child_scopes = [*scopes, lxp] if lxp.startswith(".") else [lxp]
                     entry_copy = self._clone_page_state(page_state)
                     body_state = self._clone_page_state(page_state)
-                    walk(step["steps"], child_scopes, body_state)
+                    walk(step["steps"], child_scopes, body_state, step.get("frame_path", inherited))
                     if loop_kind == "xpath":
                         page_state["max_live_turn"] = max(page_state["max_live_turn"], body_state["max_live_turn"])
                         page_state["visited_pages"].update(body_state["visited_pages"])
@@ -1820,7 +1949,7 @@ class ExplorationMemory:
                     for br in branches:
                         br_state = self._clone_page_state(page_state)
                         if isinstance(br.get("steps"), list):
-                            walk(br["steps"], list(scopes), br_state)
+                            walk(br["steps"], list(scopes), br_state, step.get("frame_path", inherited))
                         exit_states.append(br_state)
                     merged = self._merge_page_states(exit_states)
                     page_state.clear()

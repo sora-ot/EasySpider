@@ -1,0 +1,13 @@
+.xp-alternatives { margin: 7px 0 12px; font-size: 14px; color: #314358; }
+.xp-alternatives summary { cursor: pointer; color: #17599d; font-weight: 500; }
+.xp-alternatives small { font-size: 12px; margin-left: 6px; color: #64748b; }
+.xp-alternatives p { font-size: 13px; color: #58687a; margin: 6px 0; }
+.xp-alternatives .xp-item { border-left: 2px solid #bed3e7; padding-left: 8px; margin-top: 10px; }
+.xp-alternatives textarea.form-control { font: 13px/1.45 Consolas, monospace; resize: vertical; }
+.xp-alternatives .xp-item > div { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-top: 3px; }
+.xp-alternatives strong { margin-right: auto; }
+.xp-alternatives button { border: 0; padding: 4px 7px; background: transparent; color: #17599d; border-radius: 4px; }
+.xp-alternatives button:hover:enabled { background: #e9f2fb; }
+.xp-alternatives button:disabled { opacity: .4; }
+.xp-alternatives .xp-remove { color: #aa3333; }
+.xp-alternatives .xp-add { margin-top: 4px; background: #f0f6fc; }

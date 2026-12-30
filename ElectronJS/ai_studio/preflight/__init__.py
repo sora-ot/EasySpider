@@ -1,1 +1,1 @@
-"""Planning-only, network-isolated exploration for the v2 workflow generator."""
+"""Planning-only exploration in a separate online tab of the task browser."""

@@ -7,6 +7,7 @@ let root = {
     type: -1, // 0: 顺序结构；1:循环结构；2:分支结构
     option: 0,
     title: "root",
+    description: "流程根节点，按顺序组织任务中的全部步骤。",
     sequence: [],
     parameters: {
         history: 1,
@@ -141,6 +142,21 @@ let app = new Vue({
         }
     },
     methods: {
+        updatePathList(value) {
+            // Reordering or deleting rows must not attach a backup to a different target.
+            const params = this.nowNode.parameters;
+            if (params.pathListFallbackXPaths) {
+                const byPath = new Map();
+                params.pathList.split('\n').forEach((path, i) => {
+                    if (!byPath.has(path)) byPath.set(path, []);
+                    byPath.get(path).push(params.pathListFallbackXPaths[i] || []);
+                });
+                const groups = value.split('\n').map(path => byPath.get(path)?.shift() || []);
+                if (groups.some(g => g.length)) params.pathListFallbackXPaths = groups;
+                else this.$delete(params, 'pathListFallbackXPaths');
+            }
+            params.pathList = value;
+        },
         getFinalXPath: function (xpath, useLoop) { //获取最终的xpath
             // console.log(xpath, useLoop, this.parentNode);
             if (this.parentNode == null || this.parentNode.parameters == null || this.parentNode.parameters.xpath == null) {

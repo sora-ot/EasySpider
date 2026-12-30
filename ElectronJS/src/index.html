@@ -28,6 +28,31 @@
         margin-top: 10px;
         margin-bottom: 10px; /* 可根据需要调整图片之间的间距 */
     }
+
+    /* Leave room for all three actions and logos inside the window's content area. */
+    .launcher {
+        min-height: calc(100vh - 20px);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: clamp(6px, 2.5vh, 22px);
+    }
+    .launcher p, .launcher .img-container, .launcher img { margin: 0; }
+    .launcher .btn {
+        display: inline-flex;
+        justify-content: center;
+        align-items: center;
+        width: 300px;
+        height: clamp(42px, 8vh, 60px);
+        color: white;
+    }
+    .launcher .img-container { gap: clamp(6px, 2vh, 20px); }
+    .launcher img { height: clamp(36px, 9.5vh, 75px); }
+    @media (max-height: 600px) {
+        .launcher { gap: 8px; }
+        .launcher img { height: 7vh; }
+    }
 </style>
 <body>
 <div id="app">
@@ -73,20 +98,11 @@ EasySpider is a completely free and ad-free open-source software. The developmen
                       style="margin-top: 30px; width: 300px;height:60px;padding-top:12px;color:white">Agree and Start</a>
                 </p>
             </div>
-            <div v-if="step == 0">
-                <p style="margin-top: 20px">Hint: Click Button below to start.</p>
-
-                <p><a @click="step = 1"
-                      class="btn btn-primary btn-lg"
-                      style="margin-top: 15px; width: 300px;height:60px;padding-top:12px;color:white">Design/Modify Task</a>
-                </p>
-
-                <p><a @click="startInvoke('en')"
-                      @click class="btn btn-primary btn-lg"
-                      style="margin-top: 15px; width: 300px;height:60px;padding-top:12px;color:white">View/Manage/Execute
-                    Tasks</a></p>
-                <p><a @click="startStudio" class="btn btn-primary btn-lg"
-                      style="margin-top: 15px; width: 300px;height:60px;padding-top:12px;color:white">AI Workflow Studio</a></p>
+            <div v-if="step == 0" class="launcher">
+                <p>Hint: Click Button below to start.</p>
+                <a @click="step = 1" class="btn btn-primary btn-lg">Design/Modify Task</a>
+                <a @click="startInvoke('en')" class="btn btn-primary btn-lg">View/Manage/Execute Tasks</a>
+                <a @click="startStudio" class="btn btn-primary btn-lg">AI Workflow Studio</a>
                 <p>
                     <a href="https://www.easyspider.cn/index_english.html" target="_blank"
                        style="text-align: center; font-size: 18px">Browse official website to watch tutorials</a>
@@ -178,19 +194,11 @@ EasySpider is a completely free and ad-free open-source software. The developmen
                       style="margin-top: 30px; width: 300px;height:60px;padding-top:12px;color:white">同意并开始使用</a>
                 </p>
             </div>
-            <div v-if="step == 0">
-                <p style="margin-top: 20px">提示：点击下方按钮开始使用。</p>
-
-                <p><a @click="step = 1" class="btn btn-primary btn-lg"
-                      style="margin-top: 15px; width: 300px;height:60px;padding-top:12px;color:white">设计/修改任务</a>
-                </p>
-
-                <p><a @click="startInvoke('zh')"
-                      @click class="btn btn-primary btn-lg"
-                      style="margin-top: 15px; width: 300px;height:60px;padding-top:12px;color:white">查看/管理/执行任务</a>
-                </p>
-                <p><a @click="startStudio" class="btn btn-primary btn-lg"
-                      style="margin-top: 15px; width: 300px;height:60px;padding-top:12px;color:white">AI 流程工作台</a></p>
+            <div v-if="step == 0" class="launcher">
+                <p>提示：点击下方按钮开始使用。</p>
+                <a @click="step = 1" class="btn btn-primary btn-lg">设计/修改任务</a>
+                <a @click="startInvoke('zh')" class="btn btn-primary btn-lg">查看/管理/执行任务</a>
+                <a @click="startStudio" class="btn btn-primary btn-lg">AI 流程工作台</a>
                 <p>
                     <a href="https://www.easyspider.cn?lang=zh" target="_blank"
                        style="text-align: center; font-size: 18px">点此访问官网查看文档/视频教程</a>

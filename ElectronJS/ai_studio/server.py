@@ -9,6 +9,7 @@ import json
 import task_library
 import os
 import re
+import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,18 +21,21 @@ from auth import (
     PROFILE_ROOT,
     active_manual_browsers,
     close_manual_browser,
-    is_profile_busy_by_manual_browser,
+    change_profile,
+    is_verification_title,
+    reserve_profile,
+    release_profile,
     list_profiles,
     open_manual_browser,
-    profile_path,
+    resolve_profile,
 )
 from generic_agent import LoginRequired, explore, make_plan, revise
 from llm import ask_json
 from maintenance.editing import apply_plan, recorded
 from maintenance.intervals import diff
 from generic_runtime import read_inputs, run_task
-from generic_workflow import validate_generic_task
-from project_paths import CHROME_DIR, ELECTRON_ROOT, ROOT
+from generic_workflow import compile_generic_workflow, validate_generic_task
+from project_paths import CHROME_DIR, ELECTRON_ROOT, LEGACY, ROOT
 from settings import (
     MAX_PLAN_TURNS,
     MAX_USER_MESSAGE_CHARS,
@@ -51,7 +55,17 @@ from workflow_repair import (
     run_configured_repair,
 )
 
-BASE = Path(__file__).resolve().parent
+def _studio_source_root() -> Path:
+    configured = os.environ.get("EASYSPIDER_STUDIO_SOURCE", "").strip()
+    if configured and Path(configured).is_dir():
+        return Path(configured).resolve()
+    frozen_root = getattr(sys, "_MEIPASS", "")
+    if frozen_root and (Path(frozen_root) / "ai_studio").is_dir():
+        return (Path(frozen_root) / "ai_studio").resolve()
+    return Path(__file__).resolve().parent
+
+
+BASE = _studio_source_root()
 GENERATED = ROOT / "generated"
 INPUTS_DIR = ROOT / "inputs"
 MAX_UPLOAD_BYTES = 20_000_000  # ~14MB raw file after base64 encoding
@@ -106,6 +120,30 @@ def _suggest_input_alias(filename: str, existing_aliases: set[str] | None = None
         candidate = f"{base}_{idx}"
         idx += 1
     return candidate
+
+
+def _store_input(filename: str, content: bytes) -> tuple[Path, list[dict]]:
+    """Never overwrite or shadow a workbook referenced by another task."""
+    INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    name = Path(filename)
+    number = 1
+    while True:
+        target = INPUTS_DIR / filename
+        if not (LEGACY / "inputs" / filename).is_file():
+            try:
+                stream = target.open("xb")
+                break
+            except FileExistsError:
+                pass
+        number += 1
+        filename = f"{name.stem}_{number}{name.suffix}"
+    try:
+        with stream:
+            stream.write(content)
+        return target, read_inputs({"_uploaded": filename})["_uploaded"]
+    except Exception as exc:
+        target.unlink(missing_ok=True)
+        raise ValueError(f"表格解析失败，请确认文件格式有效：{exc}") from exc
 
 
 def _list_input_files() -> list[dict]:
@@ -168,6 +206,29 @@ def _task_fields(task):
             if field.get("recordASField", 1)]
 
 
+def _edit_additions(session, data):
+    """Only the user can extend the workflow's bindings. Keep existing aliases verbatim."""
+    bound = session["result"]["task"]["v2Workflow"].get("inputs") or {}
+    pending = session.get("pending_edit") or {}
+    requested = data.get("attached_inputs", pending.get("attached_inputs", {}))
+    if not isinstance(requested, dict):
+        raise ValueError("请提供有效的表格列表")
+    additions = {}
+    for alias, filename in requested.items():
+        if alias in bound:
+            if filename != bound[alias]:
+                raise ValueError(f"请为新表使用不同的别名，原流程已使用 {alias}")
+            continue
+        if (alias not in (session["result"].get("template_slots") or {})
+                and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,119}", alias)):
+            raise ValueError(f"无效的新增表格别名 {alias}")
+        if (not isinstance(filename, str) or Path(filename).name != filename or "\\" in filename
+                or Path(filename).suffix.lower() not in {".xlsx", ".csv"}):
+            raise ValueError("请从工作台上传或选择已有表格")
+        additions[alias] = filename
+    return additions
+
+
 def _mapping(task):
     return [{"name": field["name"], "xpath": field.get("relativeXPath", "")}
             for node in task.get("graph", []) if node.get("option") == 3
@@ -190,6 +251,7 @@ def _public_manifest(manifest):
         return manifest
     value = {k: v for k, v in manifest.items() if k not in {"failure_snapshot", "last_snapshot"}}
     value["has_failure_snapshot"] = bool(manifest.get("failure_snapshot") or manifest.get("failure_snapshot_path"))
+    value["verification_page"] = is_verification_title((manifest.get("failure_snapshot") or {}).get("title"))
     value["has_last_snapshot"] = bool(manifest.get("last_snapshot") or manifest.get("last_snapshot_path"))
     return value
 
@@ -210,7 +272,9 @@ def _public_result(result):
 
 def public_session(session):
     value = {key: val for key, val in session.items()
-             if key not in {"history", "undo_stack", "edit_dialogue", "edit_busy"}}
+             if key not in {"history", "undo_stack", "edit_dialogue", "edit_archive", "edit_busy"}}
+    if value.get("status") != "running":
+        value.pop("activity", None)
     if "result" in value:
         value["result"] = _public_result(value["result"])
     if value.get("pending_edit"):
@@ -219,6 +283,10 @@ def public_session(session):
             if key not in {"candidate_task", "pending_plan", "candidate_replay"}
         }
     value["undo_count"] = len(session.get("undo_stack", []))
+    value["edit_messages"] = [*session.get("edit_archive", []), *[
+        {k: turn[k] for k in ("request", "questions", "summary", "accepted") if k in turn}
+        for turn in session.get("edit_dialogue", []) if "request" in turn
+    ]]
     return value
 
 
@@ -234,7 +302,9 @@ def update_result(session, task):
     validate_generic_task(task)
     info = _workflow_info(task)
     result = session["result"]
+    result.update(profile_details(session["advanced"], task["url"]))
     result.pop("source_unmodified", None)
+    result.pop("template_slots", None)
     result.pop("synced_id", None)
     result.pop("sync_error", None)
     result.update({
@@ -250,8 +320,10 @@ def update_result(session, task):
         result.pop(key, None)
     session["plan"].update({
         "fields": _task_fields(task), "start_url": task["url"],
+        "inputs": dict(task["v2Workflow"].get("inputs") or {}),
         "output_format": task["outputFormat"], "task_name": task["name"],
     })
+    session["attached_inputs"] = dict(session["plan"]["inputs"])
     session["status"] = "preview"
     session.pop("file", None)
 
@@ -264,10 +336,14 @@ def commit_edit(session, task, message):
     session.setdefault("undo_stack", []).append({
         "result": archived_result, "plan": copy.deepcopy(session["plan"]),
         "edit_dialogue": [v for v in session.get("edit_dialogue", []) if "accepted" in v],
+        "edit_archive": session.get("edit_archive", []),
     })
     session["undo_stack"] = session["undo_stack"][-20:]
     session["edit_version"] = session.get("edit_version", 1) + 1
     update_result(session, task)
+    # Keep completed exchanges visible without resending old questions to the model.
+    exchanges = [v for v in session.get("edit_dialogue", []) if "request" in v]
+    session["edit_archive"] = [*session.get("edit_archive", []), *exchanges, {"accepted": message}][-100:]
     session["edit_dialogue"] = [*session["undo_stack"][-1]["edit_dialogue"], {"accepted": message}]
     session["edit_turns"] = 0
     session["pending_edit"] = None
@@ -286,6 +362,14 @@ def _parse_nonneg_int(value, name: str, default: int) -> int:
     if parsed < 0:
         raise ValueError(f"{name} 必须为非负整数")
     return parsed
+
+
+def _repair_options(advanced, mode):
+    if mode != "hybrid":
+        return {"timeout": 180}
+    return dict(timeout=advanced["repair_timeout"], allow_reexploration=advanced["allow_reexploration"],
+                max_reexplorations=advanced["max_reexplorations"], reexplore_steps=advanced["reexplore_steps"],
+                exploration_policy=advanced["exploration_policy"])
 
 
 def _apply_repair_outcome(session, task_before, report, *, apply_repair: bool = True):
@@ -338,10 +422,42 @@ def _apply_repair_outcome(session, task_before, report, *, apply_repair: bool = 
     return summary
 
 
+def profile_details(options, url):
+    folder = resolve_profile(options, url)
+    return {"profile_dir": str(folder) if folder else "",
+            "profile_relative_source": os.path.relpath(folder, ELECTRON_ROOT) if folder else ""}
+
+
+def reserve_session_profile(session):
+    return reserve_profile(session["advanced"], session["result"]["task"]["url"])
+
+
+def update_options(session, options):
+    result = session.get("result")
+    if result:
+        details = profile_details(options, result["task"]["url"])
+        if details["profile_dir"] != result.get("profile_dir", ""):
+            result.update(details, replay=None, replay_verdict=None, repair_report=None,
+                          samples=[], samples_stale=True, verification="compiled_only")
+            proposal = session.get("pending_edit")
+            if proposal:
+                proposal.pop("verification", None)
+                proposal.pop("candidate_replay", None)
+    session["advanced"] = options
+
+
+def _require_bound_template(session):
+    if session["result"].get("template_slots"):
+        raise ValueError("请先为模板选择输入表格，并确认应用修改。")
+
+
 def sync_current(session):
+    _require_bound_template(session)
     result = session["result"]
     if result.get("synced_id") is None:
-        result["synced_id"] = task_library.publish(result["task"], result.get("profile_relative_source"))
+        details = profile_details(session["advanced"], result["task"]["url"])
+        result.update(details)
+        result["synced_id"] = task_library.publish(result["task"], details["profile_relative_source"])
     result.pop("sync_error", None)
     return result["synced_id"]
 
@@ -357,21 +473,32 @@ def maybe_sync(session):
         session["result"]["sync_error"] = str(exc)
 
 
-def imported_session(number, options):
+def imported_session(number, options, mode="edit"):
+    if mode not in ("edit", "template"):
+        raise ValueError("请选择修改已有流程或用作模板新建")
     task, ai = task_library.import_task(number)
+    slots = {}
+    if mode == "template":
+        # Keep alias references in steps, but never keep the source file bindings or
+        # parameter-holder nodes. Rebuild them only for the selected workbooks.
+        spec = copy.deepcopy(task["v2Workflow"])
+        slots = spec.pop("inputs", None) or {}
+        spec.pop("input_excel", None)
+        spec["task_name"] = task["name"][:234] + "（副本）"
+        task = compile_generic_workflow(spec)
     fields = _task_fields(task)
-    profile = profile_path(task["url"]) if task["url"] != "about:blank" else None
     plan = {"task_name":task["name"], "start_url":task["url"], "fields":fields,
             "output_format":task["outputFormat"], "inputs":task["v2Workflow"].get("inputs", {}),
             "steps":[], "needs_clarification":False,
-            "notes":"已从 EasySpider 导入，修改后同步将创建副本。"}
+            "notes":"基于模板创建新任务。" if mode == "template" else "已从 EasySpider 导入，修改后同步将创建副本。"}
     result = {"task":task, "workflow":task["v2Workflow"],"edit_version":1,"samples":[],
               "verification":"imported","source_id":number,"source_native":not ai,
               "source_unmodified":True,
-              "profile_dir":str(profile) if profile else "",
-              "profile_relative_source":os.path.relpath(profile, ELECTRON_ROOT) if profile else "",
+              "import_mode":mode, "template_slots":slots,
+              **profile_details(options, task["url"]),
               "mapping":_mapping(task),**_workflow_info(task)}
     return {"status":"preview","result":result,"advanced":options,"plan":plan,"history":[],
+            "attached_inputs":dict(plan["inputs"] or {}),
             "undo_stack":[], "edit_version":1, "revision":1, "events":[],
             "messages":[{"role":"assistant","plan":plan}]}
 
@@ -406,16 +533,26 @@ def handle_editor(path, data, session):
             raise ValueError("请输入有效的修改要求")
         provider, key, model = resolve_model_config(data)
         evidence = [{k: v for k, v in item.items() if k in {
-            "action", "xpath", "url", "count", "program_passed", "scope_xpaths", "turn"}}
+            "action", "xpath", "url", "count", "program_passed", "scope_xpaths", "verified_fallbacks", "turn"}}
             for item in (session["result"].get("evidence_registry") or {}).values()
             if item.get("program_passed")][-60:]
+        task = session["result"]["task"]
+        additions = _edit_additions(session, data)
+        slots = session["result"].get("template_slots") or {}
+        missing = [name for alias, name in slots.items() if alias not in additions]
+        if missing:
+            raise ValueError("请先选择用于替换以下原表的文件：" + "、".join(missing))
         proposal = revise(
-            session["result"]["task"], message,
+            task, message,
             session["result"].get("dom_snapshot", {}), provider, key, model,
             session.get("edit_dialogue", []), evidence=evidence, allow_live=False,
+            added_inputs=additions, import_mode=session["result"].get("import_mode", "edit"),
+            template_aliases=list(slots),
+            fallback_limit=session["advanced"]["fallback_count"],
         )
         candidate = proposal.get("candidate_task")
         proposal.update({"version": version, "proposal_id": uuid.uuid4().hex,
+                         "attached_inputs": {**(task["v2Workflow"].get("inputs") or {}), **additions},
                          "changes": _changes(session["result"]["task"], candidate) if candidate else []})
         session["pending_edit"] = proposal
         session["edit_turns"] = session.get("edit_turns", 0) + 1
@@ -428,32 +565,44 @@ def handle_editor(path, data, session):
         proposal = session.get("pending_edit")
         if not proposal or proposal["version"] != version or proposal["proposal_id"] != data.get("proposal_id"):
             raise ValueError("修改建议已变化，请刷新后重试")
-        profile = session["result"].get("profile_dir") or None
-        if profile and is_profile_busy_by_manual_browser(Path(profile)):
-            raise ValueError("请先关闭预登录浏览器")
-        if path == "explore":
-            if not proposal.get("needs_exploration") or not proposal.get("pending_plan"):
-                raise ValueError("没有待探索的区间")
-            provider, key, model = resolve_model_config(data)
-            options = maintenance_options()
-            candidate = apply_plan(
-                session["result"]["task"], proposal["pending_plan"],
-                lambda s, u: ask_json(provider, key, model, s, u),
-                request=session["edit_dialogue"][-1]["request"], profile=profile,
-                max_actions=options["max_actions"], timeout=options["timeout"],
-                loop_mode=data.get("loop_mode", "sample"),
-                allow_writes=data.get("allow_writes") is True,
-                headless=data.get("headless", True))
-            candidate.update(version=version, proposal_id=uuid.uuid4().hex)
-            session["pending_edit"] = candidate
-        else:
-            candidate = proposal.get("candidate_task")
-            if not candidate:
-                raise ValueError("还没有可验证的候选流程")
-            replay = run_task(candidate, profile=profile, headless=data.get("headless", True), diagnostic=True)
-            fields = recorded(candidate)
-            verdict = evaluate_replay_success(candidate, replay, expected_fields=fields, min_rows=int(bool(fields)))
-            proposal.update(candidate_replay=replay, verification=verdict)
+        folder = reserve_session_profile(session)
+        profile = str(folder) if folder else None
+        try:
+            if path == "explore":
+                if not proposal.get("needs_exploration") or not proposal.get("pending_plan"):
+                    raise ValueError("没有待探索的区间")
+                provider, key, model = resolve_model_config(data)
+                options = maintenance_options()
+                exchanges = [turn for turn in session["edit_dialogue"] if "request" in turn]
+                conversation = []
+                for turn in exchanges:
+                    conversation.append("用户：" + turn["request"])
+                    conversation.extend("AI 追问：" + q for q in turn.get("questions", []))
+                candidate = apply_plan(
+                    session["result"]["task"], proposal["pending_plan"],
+                    lambda s, u: ask_json(provider, key, model, s, u),
+                    added_inputs=_edit_additions(session, {}),
+                    request="\n".join(conversation),
+                    profile=profile,
+                    snapshot=session["result"].get("dom_snapshot", {}),
+                    max_actions=options["max_actions"], timeout=options["timeout"],
+                    fallback_limit=session["advanced"]["fallback_count"],
+                    loop_mode=data.get("loop_mode", "sample"),
+                    allow_writes=data.get("allow_writes") is True,
+                    headless=data.get("headless", True))
+                candidate.update(version=version, proposal_id=uuid.uuid4().hex,
+                                 attached_inputs=proposal["attached_inputs"])
+                session["pending_edit"] = candidate
+            else:
+                candidate = proposal.get("candidate_task")
+                if not candidate:
+                    raise ValueError("还没有可验证的候选流程")
+                replay = run_task(candidate, profile=profile, headless=data.get("headless", True), diagnostic=True)
+                fields = recorded(candidate)
+                verdict = evaluate_replay_success(candidate, replay, expected_fields=fields, min_rows=int(bool(fields)))
+                proposal.update(candidate_replay=replay, verification=verdict)
+        finally:
+            release_profile(folder)
         return public_session(session)
     if path == "apply":
         proposal = session.get("pending_edit")
@@ -483,9 +632,13 @@ def handle_editor(path, data, session):
             raise ValueError("没有可撤销的修改")
         previous = session["undo_stack"].pop()
         session["edit_dialogue"] = previous.get("edit_dialogue", [])
+        session["edit_archive"] = previous.get("edit_archive", [])
         session["edit_turns"] = 0
         session.pop("file", None)
-        session["result"], session["plan"] = previous["result"], previous["plan"]
+        restored = previous["result"]
+        update_options({"result":restored}, session["advanced"])
+        session["result"], session["plan"] = restored, previous["plan"]
+        session["attached_inputs"] = dict(restored["task"]["v2Workflow"].get("inputs") or {})
         session["edit_version"] += 1
         session["result"]["edit_version"] = session["edit_version"]
         session["pending_edit"] = None
@@ -552,12 +705,15 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/library":
             return self._json(200, {"items": task_library.library()})
         if parsed.path == "/api/profiles":
-            return self._json(200, {
-                "profile_root": str(PROFILE_ROOT),
-                "easyspider_profiles_relative": os.path.relpath(PROFILE_ROOT, ELECTRON_ROOT),
-                "profiles": list_profiles(ELECTRON_ROOT),
-                "active_manual_browsers": active_manual_browsers(ELECTRON_ROOT),
-            })
+            try:
+                return self._json(200, {
+                    "profile_root": str(PROFILE_ROOT),
+                    "easyspider_profiles_relative": os.path.relpath(PROFILE_ROOT, ELECTRON_ROOT),
+                    "profiles": list_profiles(ELECTRON_ROOT),
+                    "active_manual_browsers": active_manual_browsers(ELECTRON_ROOT),
+                })
+            except (OSError, ValueError) as exc:
+                return self._json(400, {"error": str(exc)})
         if parsed.path == "/api/inputs":
             return self._json(200, {
                 "inputs_dir": str(INPUTS_DIR),
@@ -592,8 +748,29 @@ class Handler(BaseHTTPRequestHandler):
             if not self.local_request() or (origin and origin != f"http://{self.headers.get('Host')}"):
                 raise ValueError("仅接受本地页面请求")
             data = self._read(MAX_UPLOAD_BYTES if self.path == "/api/inputs/upload" else 2_000_000)
+            if self.path in {"/api/profiles/create", "/api/profiles/rename", "/api/profiles/delete"}:
+                action = self.path.rsplit("/", 1)[1]
+                profile_id = data.get("profile_id", "")
+                with LOCK:
+                    if action == "delete":
+                        if data.get("confirm") is not True:
+                            raise ValueError("请确认删除用户信息")
+                        if profile_id and global_options().get("profile_id") == profile_id:
+                            raise ValueError("此文件夹正在用作全局默认，请先更改全局高级选项")
+                    if action in {"delete", "rename"}:
+                        if any(s.get("advanced", {}).get("profile_id") == profile_id
+                               and (s.get("edit_busy") or s.get("status") in {"running", "awaiting_login"})
+                               for s in SESSIONS.values()):
+                            raise ValueError("文件夹正在使用")
+                    selected = change_profile(action, profile_id, data.get("name", ""), data.get("description"))
+                    if action == "rename":
+                        for s in SESSIONS.values():
+                            if s.get("advanced", {}).get("profile_id") == selected and s.get("result"):
+                                s["result"].update(profile_details(s["advanced"], s["result"]["task"]["url"]))
+                return self._json(200, {"profile_id": selected})
             if self.path == "/api/advanced":
                 options = advanced_options.validated(data.get("advanced"))
+                resolve_profile(options, None)
                 if data.get("global") is True:
                     save_options(options)
                 elif data.get("session"):
@@ -603,14 +780,19 @@ class Handler(BaseHTTPRequestHandler):
                             "planned", "clarifying", "error", "closed", "preview", "saved"
                         }:
                             raise ValueError("任务执行期间不能覆盖高级选项")
-                        session["advanced"] = options
+                        update_options(session, options)
+                        return self._json(200, {"advanced": options, "state": public_session(session)})
                 return self._json(200, {"advanced":options})
             if self.path == "/api/browser/open":
                 chrome_bin = Path(os.environ.get("AI_RPA_CHROME_BINARY", str(CHROME_DIR / "chrome.exe")))
-                info = open_manual_browser(data.get("url", ""), chrome_bin, ELECTRON_ROOT)
+                info = open_manual_browser(data.get("url", ""), chrome_bin, ELECTRON_ROOT,
+                                           data.get("profile_id", ""))
                 return self._json(200, info)
             if self.path == "/api/browser/close":
-                info = close_manual_browser(data.get("url") or data.get("profile_name") or None)
+                profile_id = data.get("profile_id")
+                if not profile_id:
+                    raise ValueError("请指定要关闭的用户信息")
+                info = close_manual_browser(profile_id)
                 return self._json(200, info)
             if self.path == "/api/inputs/upload":
                 filename = _sanitize_upload_filename(data.get("filename", ""))
@@ -625,23 +807,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("上传的表格文件为空")
                 if len(content) > 15_000_000:
                     raise ValueError("单个表格文件不能超过 15MB")
-                INPUTS_DIR.mkdir(parents=True, exist_ok=True)
-                target = (INPUTS_DIR / filename).resolve()
-                if not target.is_relative_to(INPUTS_DIR.resolve()):
-                    raise ValueError("非法文件路径")
-                existed_before = target.exists()
-                backup_bytes = target.read_bytes() if existed_before else None
-                target.write_bytes(content)
-                try:
-                    rows = read_inputs({"_uploaded": filename})["_uploaded"]
-                except Exception as exc:
-                    if existed_before and backup_bytes is not None:
-                        target.write_bytes(backup_bytes)
-                    else:
-                        target.unlink(missing_ok=True)
-                    raise ValueError(f"表格解析失败，请确认文件格式有效：{exc}") from exc
                 existing_aliases = set(data.get("existing_aliases") or [])
                 alias = _suggest_input_alias(filename, existing_aliases)
+                target, rows = _store_input(filename, content)
+                filename = target.name
                 return self._json(200, {
                     "ok": True,
                     "filename": filename,
@@ -653,7 +822,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if self.path == "/api/import":
                 opts = advanced_options.validated(data.get("advanced", global_options()))
-                imported = imported_session(data.get("id"), opts)
+                imported = imported_session(data.get("id"), opts, data.get("mode", "edit"))
                 sid = uuid.uuid4().hex
                 with LOCK:
                     SESSIONS[sid] = imported
@@ -705,6 +874,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(f"每条消息最多 {MAX_USER_MESSAGE_CHARS} 字")
                 previous = self._session(data) if data.get("session") else None
                 options = advanced_options.validated(data.get("advanced", (previous or {}).get("advanced", global_options())))
+                if not previous and data.get("isolated_profile") is True:
+                    options.update(use_profile=False, profile_id="")
+                resolve_profile(options, None)
                 history = list(previous["history"]) if previous else []
                 if len(history) >= MAX_PLAN_TURNS:
                     raise ValueError(f"本次对话最多规划 {MAX_PLAN_TURNS} 轮")
@@ -735,8 +907,6 @@ class Handler(BaseHTTPRequestHandler):
                         "attached_inputs": merged_attached,
                         "history": [*history, {"request": message, "url_hint": "", "answers": [], "plan": plan}],
                         "revision": len(history) + 1,
-                        "isolated_profile": bool((previous or {}).get("isolated_profile") or
-                                                 (not previous and data.get("isolated_profile") is True)),
                     }
                 return self._json(200, {"session": sid, "plan": plan,
                                         "advanced": options,
@@ -745,25 +915,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/run":
                 session = self._session(data)
                 start_url = (session.get("plan") or {}).get("start_url", "")
-                if start_url and is_profile_busy_by_manual_browser(profile_path(start_url)):
-                    raise ValueError(
-                        "该站点的预登录浏览器仍在打开中；请先关闭该 Chrome 窗口（或点击“关闭预登录浏览器”），"
-                        "再开始探索（登录状态会自动保留）。"
-                    )
                 options = advanced_options.validated(data.get("advanced", session.get("advanced", {})))
                 provider, key, model = resolve_model_config(data)
+                gate = LoginGate(session["plan"]["start_url"],
+                                  lambda reason: self._login_wait(session, reason),
+                                  lambda: self._login_resume(session), options=options)
                 with LOCK:
                     if session["status"] != "planned":
                         raise ValueError("请先确认新计划")
                     session["advanced"] = options
                     session["status"] = "running"
-                    session["events"].append("用户已确认计划")
+                    session["events"].append("已确认任务计划。")
                 sid = data["session"]
-                gate = LoginGate(session["plan"]["start_url"],
-                                  lambda reason: self._login_wait(session, reason),
-                                  lambda: self._login_resume(session))
-                if session.get("isolated_profile"):
-                    gate.profile_dir = PROFILE_ROOT / ("new-task-" + uuid.uuid4().hex)
                 LOGIN_GATES[sid] = gate
 
                 def work():
@@ -771,10 +934,11 @@ class Handler(BaseHTTPRequestHandler):
                         context = json.dumps({"requirements_history": session["history"],
                                               "confirmed_plan": session["plan"]}, ensure_ascii=False)
                         result = explore(context, session["plan"], provider, key, model,
-                                         lambda event: session["events"].append(event),
+                                         session["events"].append, activity=lambda text: session.update(activity=text),
                                          advanced=options, login_gate=gate, dom_mode="interactive")
                         with LOCK:
                             result["edit_version"] = 1
+                            result.update(profile_details(options, start_url))
                             session.update({"status": "preview", "result": result,
                                             "auto_replay_pending": options["auto_replay"],
                                             "edit_version": 1, "undo_stack": [], "edit_turns": 0})
@@ -802,6 +966,7 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     if session["status"] not in {"preview", "saved"}:
                         raise ValueError("请先生成流程")
+                    _require_bound_template(session)
                     task = session["result"]["task"]
                     validate_generic_task(task)
                     GENERATED.mkdir(parents=True,exist_ok=True)
@@ -811,6 +976,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"file": str(path), "state": public_session(session)})
             if self.path == "/api/replay":
                 session = self._session(data)
+                _require_bound_template(session)
                 opts = session.get("advanced", {})
                 diag = bool(data.get("diagnostic", opts.get("diagnostic", replay_diagnostic())))
                 do_auto_repair = bool(data.get("auto_repair", opts.get("auto_repair", auto_repair_on_replay())))
@@ -829,17 +995,14 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("请先完成生成或修改")
                     if data.get("automatic") and not session.get("auto_replay_pending"):
                         raise ValueError("当前任务没有待执行的自动回放")
-                    session["auto_replay_pending"] = False
                     task = copy.deepcopy(session["result"]["task"])
                     expected_fields = list(session["plan"].get("fields") or _task_fields(task))
                     eff_min_rows = _parse_nonneg_int(
                         eff_min_rows_raw, "min_rows", 1 if expected_fields else 0
                     )
-                    profile = session["result"].get("profile_dir") or None
-                    if profile and is_profile_busy_by_manual_browser(Path(profile)):
-                        raise ValueError(
-                            "该站点的预登录浏览器仍在打开中；请先关闭该 Chrome 窗口（或点击“关闭预登录浏览器”），再执行回放。"
-                        )
+                    folder = reserve_session_profile(session)
+                    profile = str(folder) if folder else None
+                    session["auto_replay_pending"] = False
                     session["edit_busy"] = True
                 repair_summary = None
                 try:
@@ -877,7 +1040,8 @@ class Handler(BaseHTTPRequestHandler):
                             expected_fields=expected_fields,
                             min_rows=eff_min_rows,
                             max_rounds=eff_max_rounds,
-                            timeout=maintenance_options()["timeout"] if eff_repair_mode == "hybrid" else 180,
+                            fallback_limit=session["advanced"]["fallback_count"],
+                            **_repair_options(session["advanced"], eff_repair_mode),
                             headless=headless,
                             profile=profile,
                         )
@@ -890,6 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
                         with LOCK:
                             maybe_sync(session)
                 finally:
+                    release_profile(folder)
                     with LOCK:
                         session["edit_busy"] = False
                 payload = {
@@ -902,6 +1067,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, payload)
             if self.path == "/api/repair":
                 session = self._session(data)
+                _require_bound_template(session)
                 eff_mode = (
                     validate_repair_mode(data["repair_mode"])
                     if data.get("repair_mode") is not None
@@ -922,11 +1088,8 @@ class Handler(BaseHTTPRequestHandler):
                     eff_min_rows = _parse_nonneg_int(
                         data.get("min_rows"), "min_rows", 1 if expected_fields else 0
                     )
-                    profile = session["result"].get("profile_dir") or None
-                    if profile and is_profile_busy_by_manual_browser(Path(profile)):
-                        raise ValueError(
-                            "该站点的预登录浏览器仍在打开中；请先关闭该 Chrome 窗口（或点击“关闭预登录浏览器”），再执行修复。"
-                        )
+                    folder = reserve_session_profile(session)
+                    profile = str(folder) if folder else None
                     session["edit_busy"] = True
                     existing_replay = session["result"].get("replay")
                     samples_stale = bool(session["result"].get("samples_stale", False))
@@ -968,7 +1131,8 @@ class Handler(BaseHTTPRequestHandler):
                         expected_fields=expected_fields,
                         min_rows=eff_min_rows,
                         max_rounds=eff_rounds,
-                        timeout=maintenance_options()["timeout"] if eff_mode == "hybrid" else 180,
+                        fallback_limit=session["advanced"]["fallback_count"],
+                        **_repair_options(session["advanced"], eff_mode),
                         headless=headless,
                         profile=profile,
                     )
@@ -979,6 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                         if apply_repair and report.get("repaired"):
                             maybe_sync(session)
                 finally:
+                    release_profile(folder)
                     with LOCK:
                         session["edit_busy"] = False
                 return self._json(200, {"repair": repair_summary, "state": public_session(session)})
@@ -1006,7 +1171,12 @@ def main():
     args = parser.parse_args()
     service = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     if args.desktop:
-        import sys
+        # On Windows, the blocking stdin watcher can stall NumPy's native
+        # initialization when openpyxl is first imported by an HTTP thread.
+        # Load it before watching the parent, including on a cold inputs list.
+        if sys.platform == "win32":
+            import openpyxl  # noqa: F401
+
         def watch_parent():
             sys.stdin.buffer.read()
             service.shutdown()

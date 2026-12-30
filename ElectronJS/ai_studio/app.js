@@ -4,20 +4,19 @@ let session = sessionStorage.getItem('ai_rpa_session');
 let config = null, messages = [], latestPlan = null, revision = 0;
 let stateStatus = 'new', busy = false, timer = null, conversationEpoch = 0;
 let attachedInputs = {}, availableInputs = [], uploadingFile = false;
+let attachmentKey = '', boundInputs = {}, plannedInputs = {};
+let templateSlots = {};
 let profileState = {profiles:[], active_manual_browsers:[], profile_root:'', easyspider_profiles_relative:''};
 
 let taskOptions = null, globalEditing = false;
 function globalOptions() { return {...config.global_options}; }
 function currentOptions() { return taskOptions || globalOptions(); }
-function optionsLabel() {
-  if (!config) return;
-  const o = currentOptions();
-  const mode = {interactive:'正式探索在线操作，可能提交',offline:'正式探索离线',sample:'在线首行样本，可能提交',test:'测试环境'}[o.write_policy];
-  $('options-label').textContent = [o.pre_explore ? '预探索最多 ' + o.pre_max_steps + ' 步' : '预探索关闭',
-    mode, o.auto_replay ? '自动回放' : '手动回放', o.auto_sync ? '自动同步' : '手动同步'].join(' · ');
-}
 const fields = $('advanced-form').elements;
 function optionsAvailability() {
+  fields.profile_id.disabled = !fields.use_profile.checked;
+  $('profile-note').textContent = fields.use_profile.checked ?
+    '工作台探索、回放和修复会使用所选文件夹。可在侧栏的站点登录中管理。' :
+    '使用临时浏览器。当前窗口中的登录状态不会保留到下一次探索或回放。';
   fields.pre_max_steps.disabled = !fields.pre_explore.checked;
   const policy = fields.write_policy.value;
   $('write-note').textContent = {
@@ -31,8 +30,20 @@ function optionsAvailability() {
   fields.auto_repair.disabled = config.repair_mode === 'off';
   if (fields.auto_repair.disabled) fields.auto_repair.checked = false;
   fields.max_rounds.disabled = fields.auto_repair.disabled;
+  const hybrid = config.repair_mode === 'hybrid';
+  const single = fields.max_rounds.valueAsNumber === 1;
+  fields.repair_timeout.disabled = !hybrid;
+  fields.allow_reexploration.disabled = !hybrid || single;
+  fields.max_reexplorations.disabled = fields.allow_reexploration.disabled || !fields.allow_reexploration.checked;
+  fields.reexplore_steps.max = Math.max(30, config.advanced_defaults.reexplore_steps);
+  fields.reexplore_steps.disabled = fields.max_reexplorations.disabled || !fields.max_reexplorations.valueAsNumber;
+  $('repair-note').textContent = !hybrid ? '故障探索和总超时适用于混合修复模式。'
+    : single ? '只修复一轮时没有后续轮次，故障探索不会启动。'
+    : fields.reexplore_steps.disabled ? '故障探索已关闭，仍可根据失败快照修复。'
+    : '同一故障最多探索一次。查看控件、观察、点击、滚动或等待各算一步。前缀恢复和总结不计步。';
 }
 function fillOptions(o) {
+  profileChoices(fields.profile_id, o.profile_id);
   for (const [name,value] of Object.entries(o)) {
     const input = fields.namedItem(name);
     if (!input) continue;
@@ -41,7 +52,8 @@ function fillOptions(o) {
   }
   optionsAvailability();
 }
-function openOptions(global) {
+async function openOptions(global) {
+  try { await loadProfiles(); } catch (exc) { error(exc.message); return; }
   globalEditing = global;
   $('options-error').textContent = '';
   $('options-title').textContent = global ? '全局高级选项' : '本任务高级选项';
@@ -54,6 +66,7 @@ function openOptions(global) {
 $('global-options').onclick = () => openOptions(true);
 $('task-options').onclick = () => openOptions(false);
 $('advanced-form').onchange = optionsAvailability;
+$('advanced-form').oninput = optionsAvailability;
 $('cancel-options').onclick = () => $('advanced-dialog').close();
 $('reset-options').onclick = () => fillOptions(globalEditing ? config.advanced_defaults : globalOptions());
 $('advanced-form').onsubmit = async event => {
@@ -67,8 +80,8 @@ $('advanced-form').onsubmit = async event => {
   try {
     const data = await api('/api/advanced', {advanced:value, global:globalEditing, session:globalEditing ? null : session});
     if (globalEditing) config.global_options = data.advanced;
+    else if (data.state) hydrate(data.state);
     else taskOptions = data.advanced;
-    optionsLabel();
     $('advanced-dialog').close();
   } catch (exc) { $('options-error').textContent = exc.message; }
   finally { $('apply-options').disabled = false; }
@@ -79,8 +92,70 @@ function error(message = '') {
   const id = $('setup-card').open ? 'settings-error' : $('profile-browser-card').open ? 'profile-error' : 'error';
   $(id).textContent = message;
 }
-function statusLabel(status) {
-  return status === 'closed' ? '自动控制浏览器已关闭，网页探索已结束。' : status;
+function atBottom(scroller) {
+  // scrollTop can be fractional at non-integer display scales.
+  return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2;
+}
+function progressVisible() {
+  return !$('progress-card').classList.contains('hidden');
+}
+function resultReady() {
+  return stateStatus === 'preview' || stateStatus === 'saved';
+}
+let newProgress = false;
+function updateJumpButton() {
+  if (!progressVisible()) return;
+  const button = $('progress-latest');
+  const ready = resultReady();
+  button.hidden = ready ? $('result-card').getBoundingClientRect().top < innerHeight - 70 :
+    atBottom(document.scrollingElement);
+  if (button.hidden) { newProgress = false; return; }
+  const label = ready ? '查看生成结果' : stateStatus === 'awaiting_login' ? '前往登录确认' :
+    stateStatus === 'error' || stateStatus === 'closed' ? '查看停止原因' :
+    newProgress ? '有新进展，回到底部' : '回到底部';
+  const caption = button.querySelector('span');
+  if (caption.textContent !== label) caption.textContent = label;
+}
+function jumpToLatest() {
+  if (resultReady()) $('result-card').scrollIntoView({block:'start'});
+  else document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+  updateJumpButton();
+}
+$('progress-latest').onclick = jumpToLatest;
+window.addEventListener('scroll', updateJumpButton, {passive:true});
+window.addEventListener('resize', updateJumpButton);
+
+function progressStatus(state) {
+  if (state.status === 'running') return state.activity || '正在打开目标网页…';
+  if (state.status === 'awaiting_login') return '探索已暂停，请在浏览器中完成登录或验证。';
+  if (state.status === 'closed') return '浏览器已关闭，网页探索已结束。';
+  if (state.status === 'error') {
+    const reason = state.error || '';
+    if (reason.includes('达到模型决策预算')) return '已达到生成轮数上限，尚未生成流程。请细化需求，或在本任务选项中调高“最多生成轮数”。';
+    if (reason.startsWith('模型请求失败')) return '模型请求失败，请检查网络和模型设置后重试。';
+    if (/登录|用户信息/.test(reason) && reason.length < 80) return reason;
+    return '探索未完成。请查看错误详情，调整需求或设置后重试。';
+  }
+  return '探索完成，可在下方查看流程。';
+}
+function renderProgress(state, reset = false) {
+  const list = $('events');
+  const events = state.events || [];
+  if (reset) {
+    list.replaceChildren();
+    $('progress-details').open = false;
+    newProgress = false;
+  }
+  // The server sends the whole append-only history. Keep existing rows (and text selections) intact.
+  for (let i = list.childElementCount; i < events.length; i++) {
+    list.append(textElement('li', events[i]));
+    newProgress = true;
+  }
+  const status = $('status'), label = progressStatus(state);
+  status.dataset.state = state.status;
+  if (status.textContent !== label) status.textContent = label;
+  $('progress-details').hidden = !state.error || state.error === label;
+  $('progress-error').textContent = state.error || '';
 }
 function charCount(value) { return Array.from(value).length; }
 function credentials() {
@@ -126,8 +201,18 @@ function renderPlan(bubble, plan, number) {
     bubble.append(questions);
   }
 }
+function updateChatJump() {
+  $('chat-latest').hidden = atBottom($('chat-log'));
+}
+$('chat-log').addEventListener('scroll', updateChatJump, {passive:true});
+new ResizeObserver(updateChatJump).observe($('chat-log'));
+$('chat-latest').onclick = () => {
+  $('chat-log').scrollTop = $('chat-log').scrollHeight;
+  updateChatJump();
+};
 function renderMessages(items) {
   const log = $('chat-log');
+  const follow = atBottom(log), top = log.scrollTop;
   log.replaceChildren();
   let number = 0;
   items.forEach(item => {
@@ -149,7 +234,8 @@ function renderMessages(items) {
     }
     log.append(bubble);
   });
-  log.scrollTop = log.scrollHeight;
+  log.scrollTop = follow ? log.scrollHeight : top;
+  updateChatJump();
 }
 let library = [], selectedId = null, activeResult = null;
 function drawLibrary() {
@@ -158,6 +244,8 @@ function drawLibrary() {
   $('library-error').textContent = '';
   const query = $('library-search').value.trim().toLowerCase();
   const matches = library.filter(item => ('#' + item.id + ' ' + item.name + ' ' + item.host).toLowerCase().includes(query));
+  const [key, direction] = $('library-sort').value.split('-');
+  matches.sort((a,b) => (direction === 'asc' ? 1 : -1) * (a[key] - b[key] || a.id - b.id));
   $('library-count').textContent = matches.length + ' 个任务';
   const list = $('library-list');
   list.replaceChildren();
@@ -166,7 +254,7 @@ function drawLibrary() {
     const row = textElement('button', '', 'library-row');
     row.setAttribute('aria-pressed','false');
     const title = textElement('strong', item.name);
-    const stamp = new Date(item.modified * 1000).toLocaleDateString();
+    const stamp = new Date(item.modified * 1000).toLocaleString('zh-CN', {hour12:false});
     row.append(title, textElement('small', [item.ai ? 'AI 流程' : '原生流程', '#' + item.id, item.host, stamp].filter(Boolean).join(' · ')));
     row.onclick = () => {
       list.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed','false');
@@ -180,9 +268,15 @@ function drawLibrary() {
   }
 }
 $('library-search').oninput = drawLibrary;
-$('edit-existing').onclick = () => $('import-task').click();
+$('library-sort').onchange = drawLibrary;
+function updateImportMode() {
+  $('import-confirm').textContent = $('import-template').checked ? '从模板新建' : '导入并编辑';
+}
+$('import-edit').onchange = $('import-template').onchange = updateImportMode;
 $('import-task').onclick = async () => {
   library = []; $('library-search').value = '';
+  $('import-edit').checked = true;
+  updateImportMode();
   drawLibrary();
   $('library-list').textContent = '正在读取本地任务…';
   $('library-dialog').showModal();
@@ -203,7 +297,8 @@ $('import-confirm').onclick = async () => {
   $('import-confirm').disabled = true;
   busy = true; updateControls();
   try {
-    const data = await api('/api/import', {id:selectedId, advanced:session ? globalOptions() : currentOptions()});
+    const mode = $('import-template').checked ? 'template' : 'edit';
+    const data = await api('/api/import', {id:selectedId, mode, advanced:session ? globalOptions() : currentOptions()});
     rememberPrevious();
     conversationEpoch++;
     session = data.session;
@@ -228,70 +323,82 @@ $('sync').onclick = async () => {
 function showSync(result) {
   activeResult = result;
   $('result-name').textContent = result.task.name;
-  const source = result.source_id == null ? '' : '来自任务 #' + result.source_id +
+  const source = result.source_id == null ? '' : (result.import_mode === 'template' ? '基于模板 #' : '来自任务 #') + result.source_id +
     (result.source_native ? ' · 已转换为 AI 流程，请核对节点与输出设置。' : ' · ');
   $('sync-info').textContent = source + (result.synced_id != null ?
     '已同步为 EasySpider 任务 #' + result.synced_id : result.sync_error ?
     '同步失败，请重试。' + result.sync_error : '同步时将创建新任务，保留原版本。');
-  $('profile-path').textContent = result.profile_relative_source ? 'EasySpider 用户信息目录 · ' + result.profile_relative_source : '';
+  $('profile-path').textContent = result.profile_relative_source ?
+    '工作台用户信息目录 · ' + result.profile_relative_source : '工作台使用临时浏览器';
   $('sync').textContent = result.synced_id == null ? '同步到 EasySpider' : '已同步 #' + result.synced_id;
 }
 $('menu').onclick = () => document.body.classList.toggle('toggled');
 $('sidebar').addEventListener('click', e => {
   if (e.target.closest('button') && matchMedia('(max-width: 820px)').matches) document.body.classList.remove('toggled');
 });
-document.querySelectorAll('[data-example]').forEach(button => button.onclick = () => {
-  $('chat-input').value = button.dataset.example;
-  $('chat-input').focus(); updateControls();
-});
 
 function updateControls() {
   const limit = config?.max_user_message_chars || 1000;
   const turns = config?.max_plan_turns || 15;
-  const count = charCount($('chat-input').value.trim());
-  const exhausted = !window.WorkflowEditor?.hasTask() && revision >= turns;
-  const waiting = busy || uploadingFile || stateStatus === 'running' || stateStatus === 'planning' || stateStatus === 'awaiting_login';
   const hasTask = !!window.WorkflowEditor?.hasTask();
+  const count = charCount($(hasTask ? 'edit-message' : 'chat-input').value.trim());
+  const exhausted = !hasTask && revision >= turns;
+  const waiting = busy || uploadingFile || stateStatus === 'running' || stateStatus === 'planning' || stateStatus === 'awaiting_login';
   const start = !latestPlan && !messages.length;
   document.body.classList.toggle('start',start);
-  show('chat-log', !start && !hasTask);
-  show('suggestions',start && !count);
+  const slot = $(hasTask ? 'edit-composer' : 'plan-composer');
+  if ($('composer-panel').parentElement !== slot) slot.append($('composer-panel'));
+  show('plan-composer', stateStatus !== 'running' && stateStatus !== 'awaiting_login');
+  show('chat-input', !hasTask);
+  show('send', !hasTask);
+  show('edit-message', hasTask);
+  show('propose-edit', hasTask);
+  // Keep the plan above the timeline in place when the result arrives.
+  const showPlan = !start && (!hasTask || progressVisible());
+  show('chat-card', !hasTask || showPlan);
+  const revealPlan = showPlan && $('chat-log').classList.contains('hidden');
+  show('chat-log', showPlan);
+  if (revealPlan) $('chat-log').scrollTop = $('chat-log').scrollHeight;
+  if (!showPlan) $('chat-latest').hidden = true;
   show('greeting',start);
   show('run',stateStatus === 'planned');
-  show('turn-hint',!start && !hasTask);
+  show('turn-hint',showPlan);
   show('char-count', !!count);
-  show('upload-excel',!hasTask);
-  show('existing-input-select',!hasTask && availableInputs.length > 0);
-  show('attached-inputs-bar',!hasTask && Object.keys(attachedInputs).length > 0);
+  show('existing-input-select',availableInputs.length > 0);
+  show('attached-inputs-bar',Object.keys(attachedInputs).length > 0);
+  $('attached-inputs-bar').inert = waiting || exhausted;
   $('task-name').textContent = latestPlan?.task_name || '';
-  $('chat-input').placeholder = hasTask ? '描述你想修改的步骤或字段…' : '描述目标网站、操作步骤和希望得到的结果…';
-  $('import-task').disabled = $('edit-existing').disabled = waiting || !config;
+  $('import-task').disabled = waiting || !config;
   $('previous-task').disabled = $('toggle-profile-browser').disabled = waiting;
-  $('sync').disabled = waiting || activeResult?.synced_id != null;
+  const unbound = Object.keys(templateSlots).length > 0;
+  $('sync').disabled = waiting || unbound || activeResult?.synced_id != null;
   $('model-badge').disabled = waiting || !config;
-  $('save').disabled = $('replay').disabled = waiting;
+  $('save').disabled = $('replay').disabled = waiting || unbound;
+  if ($('repair')) $('repair').disabled = waiting || unbound;
+  $('template-inputs').inert = waiting;
+  window.WorkflowEditor?.setBusy(waiting);
   if (config) $('model-badge').textContent = $('model').value || $('provider').selectedOptions[0].textContent;
   $('chat-input').maxLength = limit;
   $('char-count').textContent = `${count}/${limit} 字`;
   $('turn-hint').textContent = `规划 ${revision}/${turns}`;
-  $('chat-input').disabled = waiting || exhausted;
+  $('chat-input').disabled = waiting || exhausted || hasTask;
   $('new-task').disabled = waiting;
   $('change-settings').disabled = waiting || !config;
   $('task-options').disabled = !config || waiting;
-  optionsLabel();
-  if ($('upload-excel')) $('upload-excel').disabled = waiting || exhausted || hasTask;
-  if ($('existing-input-select')) $('existing-input-select').disabled = waiting || exhausted || hasTask;
-  $('send').disabled = !config || waiting || exhausted || !count || count > limit;
-  $('run').disabled = waiting || stateStatus !== 'planned' || !latestPlan ||
+  $('upload-excel').disabled = $('existing-input-select').disabled = waiting || exhausted;
+  $('send').disabled = hasTask || !config || waiting || exhausted || !count || count > limit;
+  const changed = stateStatus === 'planned' && !matchesAttachments(plannedInputs);
+  $('run').disabled = waiting || changed || stateStatus !== 'planned' || !latestPlan ||
     latestPlan.needs_clarification || !latestPlan.start_url;
-  $('chat-hint').textContent = uploadingFile ? '正在上传并解析表格，请稍候…' :
+  $('chat-hint').textContent = hasTask ? '' : uploadingFile ? '正在上传并解析表格，请稍候…' :
+    progressVisible() ? '' :
+    replayInFlight ? '正在隔离回放，完成后可以继续编辑。' :
     stateStatus === 'planning' || busy ? 'AI 正在处理，请稍候。' :
-    stateStatus === 'awaiting_login' ? '请先在 Chrome 中完成登录并点击“已完成登录”。' :
-    stateStatus === 'running' ? '已确认流程，正在探索网页。' : exhausted ?
-    (latestPlan?.needs_clarification ? '已到对话上限且仍需补充，请开始新对话。' : '已到对话上限，可以确认当前流程或开始新对话。') :
-    (!latestPlan ? '' :
+    changed ? '表格已变更，请发送补充要求，更新计划后再开始探索。' :
+    exhausted ? (latestPlan?.needs_clarification ? '已到对话上限且仍需补充，请开始新对话。' : '已到对话上限，可以确认当前流程或开始新对话。') :
+    (!latestPlan || hasTask ? '' :
       latestPlan.needs_clarification ? '请在下方回答一个或多个问题，AI 会保留此前要求并更新流程。' :
-      (hasTask ? '已有流程图：继续输入将生成局部修改建议，确认后才应用。' : '可以确认当前流程，或继续发送修改意见。'));
+      '可以确认当前流程，或继续发送修改意见。');
 }
 function pickUnusedAlias(base, usedSet) {
   let clean = String(base || 'excel').replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').toLowerCase() || 'excel';
@@ -300,7 +407,58 @@ function pickUnusedAlias(base, usedSet) {
   while (usedSet.has(candidate)) { candidate = `${clean.slice(0, 28)}_${idx}`; idx += 1; }
   return candidate;
 }
+function missingTemplateInputs() {
+  return Object.keys(templateSlots).filter(alias => !Object.hasOwn(attachedInputs, alias));
+}
+function attachTable(meta) {
+  const slots = Object.keys(templateSlots);
+  const alias = slots.length === 1 && missingTemplateInputs().length
+    ? slots[0] : pickUnusedAlias(meta.alias, new Set([...slots, ...Object.keys(attachedInputs)]));
+  attachedInputs[alias] = {...meta, alias};
+  return alias;
+}
+function renderTemplateInputs() {
+  const panel = $('template-inputs');
+  const slots = Object.entries(templateSlots);
+  panel.replaceChildren();
+  show('template-inputs', !!slots.length);
+  if (!slots.length) return;
+  const single = slots.length === 1;
+  panel.append(textElement('div', single ? '为新任务选择输入表格' : '为每张原表指定新任务使用的表格'));
+  panel.append(textElement('div', single ?
+    '上传或选择已有表格，第一张表会接替原表。确认应用后才能回放或同步。' :
+    '先在下方添加表格，再为每项选择对应文件。确认应用后才能回放或同步。', 'hint'));
+  for (const [slot, oldFile] of slots) {
+    const label = textElement('label', '替换「' + oldFile + '」');
+    const select = document.createElement('select');
+    select.append(new Option('请选择对应的表格', ''));
+    for (const [alias, meta] of Object.entries(attachedInputs)) {
+      select.append(new Option(meta.filename, alias));
+    }
+    select.value = Object.hasOwn(attachedInputs, slot) ? slot : '';
+    select.onchange = () => {
+      const from = select.value;
+      if (from === slot) return;
+      const previous = attachedInputs[slot], chosen = attachedInputs[from];
+      delete attachedInputs[slot];
+      if (chosen) {
+        delete attachedInputs[from];
+        attachedInputs[slot] = {...chosen, alias:slot};
+      }
+      if (previous) {
+        const alias = from || pickUnusedAlias(previous.filename.replace(/\.[^.]+$/, ''),
+          new Set([...Object.keys(templateSlots), ...Object.keys(attachedInputs)]));
+        attachedInputs[alias] = {...previous, alias};
+      }
+      renderAttachedInputs();
+      updateControls();
+    };
+    label.append(select);
+    panel.append(label);
+  }
+}
 function renderAttachedInputs() {
+  renderTemplateInputs();
   const bar = $('attached-inputs-bar');
   if (!bar) return;
   bar.replaceChildren();
@@ -309,10 +467,17 @@ function renderAttachedInputs() {
   entries.forEach(([alias, meta]) => {
     const pill = document.createElement('span');
     pill.className = 'pill';
+    const bound = Object.hasOwn(boundInputs, alias);
+    if (resultReady()) {
+      pill.classList.toggle('pending', !bound);
+      pill.append(textElement('small', bound ? '原流程' : Object.hasOwn(templateSlots, alias) ? '替换原表' : '待应用'));
+    }
     const cols = Array.isArray(meta.columns) && meta.columns.length ?
       ` · 列：${meta.columns.slice(0, 4).join('、')}${meta.columns.length > 4 ? '…' : ''}` : '';
     const rows = meta.row_count != null ? `${meta.row_count} 行 · ` : '';
     pill.append(textElement('span', `${meta.filename}（${rows}别名 ${alias}${cols}）`));
+    bar.append(pill);
+    if (bound) return;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = '×';
@@ -321,17 +486,28 @@ function renderAttachedInputs() {
     btn.onclick = () => {
       delete attachedInputs[alias];
       renderAttachedInputs();
+      updateControls();
       if ($('upload-hint')) $('upload-hint').textContent = `已从当前对话移除 ${meta.filename}（文件仍保存在 inputs/ 目录中）`;
     };
     pill.append(btn);
-    bar.append(pill);
   });
 }
+function syncSessionInputs(state) {
+  const key = [session, state.revision, state.result?.edit_version, state.pending_edit?.proposal_id].join(':');
+  // Settings, save and replay refresh the same version. Preserve unsent additions.
+  if (key === attachmentKey) return;
+  attachmentKey = key;
+  boundInputs = state.result?.task?.v2Workflow?.inputs || {};
+  templateSlots = state.result?.template_slots || {};
+  plannedInputs = state.attached_inputs || state.plan?.inputs || {};
+  syncAttachedFromMap(state.pending_edit?.attached_inputs || (state.result ? boundInputs : plannedInputs));
+  $('upload-hint').textContent = '';
+}
 function syncAttachedFromMap(map) {
-  const next = {};
+  const next = Object.create(null);
   const byFile = new Map(availableInputs.map(item => [item.filename, item]));
   Object.entries(map || {}).forEach(([alias, filename]) => {
-    const known = byFile.get(filename) || attachedInputs[alias] || {};
+    const known = byFile.get(filename) || (attachedInputs[alias]?.filename === filename ? attachedInputs[alias] : {});
     next[alias] = {
       filename,
       alias,
@@ -343,11 +519,11 @@ function syncAttachedFromMap(map) {
   renderAttachedInputs();
 }
 function attachedInputsPayload() {
-  const out = {};
-  Object.entries(attachedInputs).forEach(([alias, meta]) => {
-    if (meta?.filename) out[alias] = meta.filename;
-  });
-  return out;
+  return Object.fromEntries(Object.entries(attachedInputs).map(([alias, meta]) => [alias, meta.filename]));
+}
+function matchesAttachments(map) {
+  return Object.keys(attachedInputs).length === Object.keys(map).length &&
+    Object.entries(map).every(([alias, filename]) => attachedInputs[alias]?.filename === filename);
 }
 async function refreshInputs() {
   const select = $('existing-input-select');
@@ -394,67 +570,181 @@ function readFileAsBase64(file) {
     reader.readAsDataURL(file);
   });
 }
-function renderProfiles(data, customNotice = '') {
-  profileState = data || profileState;
-  const active = profileState.active_manual_browsers || [];
-  const profiles = profileState.profiles || [];
-  const realProfiles = profiles.filter(p => !p.is_local_test);
-  const localCount = profiles.length - realProfiles.length;
-  if ($('close-profile-browser')) $('close-profile-browser').disabled = active.length === 0;
-  if ($('saved-profiles-summary')) {
-    $('saved-profiles-summary').textContent =
-      `已保存的站点用户信息目录（${realProfiles.length} 个站点${localCount ? `，另有 ${localCount} 个本地测试目录` : ''}）`;
+function profileChoices(select, value) {
+  const opts = [new Option('跟随 EasySpider 设置（按站点匹配旧目录）','')];
+  for (const p of profileState.profiles) {
+    opts.push(new Option(p.name + ' · ' + p.source + (p.manual_browser_open ? ' · 已打开' : ''), p.id));
   }
-  if ($('profiles-root-hint')) {
-    $('profiles-root-hint').textContent =
-      '工作台站点目录 · ' + profileState.profile_root;
+  if (value && !profileState.profiles.some(p => p.id === value)) {
+    opts.push(new Option('原文件夹已移除，请重新选择', value));
   }
-  const list = $('saved-profiles-list');
-  if (list) {
-    list.replaceChildren();
-    if (!realProfiles.length) {
-      list.append(textElement('div', '暂无已保存的真实站点用户信息目录；打开站点预登录浏览器后会自动创建。', 'hint'));
-    } else {
-      realProfiles.forEach(item => {
-        const row = document.createElement('div');
-        row.className = 'profile-item';
-        const status = item.manual_browser_open ? ' · 预登录窗口已打开' :
-          item.in_use_by_explore ? ' · AI 探索使用中' :
-          item.has_cookies ? ' · 已含登录/Cookie' : ' · 空目录';
-        const left = textElement('span', `${item.name}${status}`);
-        const right = document.createElement('span');
-        right.append(textElement('span', 'EasySpider 路径：'));
-        right.append(textElement('code', item.easyspider_relative_path));
-        row.append(left, right);
-        list.append(row);
-      });
-    }
+  select.replaceChildren(...opts);
+  if (opts.some(o => o.value === value)) select.value = value;
+}
+async function loadProfiles() {
+  const res = await fetch('/api/profiles');
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || '无法加载用户信息');
+  profileState = data;
+}
+let loginId = '', profilePage = 0, editingId = '', deletingId = '';
+const profilesPerPage = 10;
+function selectedProfile() {
+  return profileState.profiles.find(item => item.id === loginId);
+}
+function canOpenProfile() {
+  const item = selectedProfile();
+  return !!$('profile-url').value.trim() && (!loginId || !!item) &&
+    !item?.manual_browser_open && !item?.in_use_by_explore;
+}
+function showSelection() {
+  const item = selectedProfile();
+  $('login-selection').textContent = item ? '当前选择 · ' + item.name :
+    loginId ? '原文件夹已移除，请重新选择' : '跟随 EasySpider 设置';
+  $('open-profile-browser').disabled = !canOpenProfile();
+}
+function renderProfilePage() {
+  const list = $('profile-list');
+  const profiles = profileState.profiles;
+  const pages = Math.max(1,Math.ceil(profiles.length / profilesPerPage));
+  profilePage = Math.max(0,Math.min(profilePage,pages-1));
+  const first = profilePage * profilesPerPage;
+  list.replaceChildren();
+  $('profile-count').textContent = '用户信息文件夹 · ' + profiles.length;
+  $('profile-page').textContent = '第 ' + (profilePage+1) + ' / ' + pages + ' 页';
+  $('profile-prev').disabled = profilePage === 0;
+  $('profile-next').disabled = profilePage + 1 >= pages;
+  for (const item of profiles.slice(first,first+profilesPerPage)) {
+    const row = document.createElement('div');
+    row.className = 'profile-row';
+    const label = document.createElement('label');
+    const choice = document.createElement('input');
+    choice.type = 'radio';
+    choice.name = 'login-profile';
+    choice.value = item.id;
+    choice.checked = loginId === item.id;
+    choice.onchange = () => { loginId = item.id; showSelection(); };
+    const info = textElement('span','','profile-text');
+    info.title = item.easyspider_relative_path;
+    const status = item.manual_browser_open ? '已打开' : item.in_use_by_explore ? '使用中' :
+      item.desktop_default ? 'EasySpider 默认' : item.source;
+    info.append(textElement('strong', item.name),textElement('span',status,'profile-source'));
+    if (item.description) info.append(textElement('span',item.description,'profile-description'));
+    label.append(choice,info);
+    const buttons = textElement('div','','profile-buttons');
+    const edit = textElement('button','编辑','plain edit-profile');
+    const remove = textElement('button','删除','plain remove-profile');
+    edit.disabled = item.manual_browser_open || item.in_use_by_explore;
+    edit.onclick = () => editProfile(item);
+    remove.disabled = edit.disabled || !item.removable;
+    remove.title = !item.removable ? '默认目录及旧版目录受保护' : edit.disabled ? '正在使用' : '删除文件夹';
+    remove.onclick = () => confirmDeleteProfile(item);
+    buttons.append(edit,remove);
+    row.append(label,buttons);
+    list.append(row);
   }
-  const infoBox = $('profile-info');
-  if (!infoBox) return;
-  if (active.length > 0) {
-    const lines = active.map(item =>
-      `已打开预登录浏览器：${item.url}\n` +
-      `用户信息目录：${item.profile_dir}\n` +
-      `EasySpider 用户信息路径 · ${item.easyspider_relative_path}`
-    );
-    lines.push('请在该 Chrome 中完成登录/验证后，关闭浏览器窗口（或点击上方“关闭预登录浏览器”），再开始 AI 探索。');
-    infoBox.textContent = (customNotice ? customNotice + '\n' : '') + lines.join('\n\n');
-    show('profile-info', true);
-  } else if (customNotice) {
-    infoBox.textContent = customNotice;
-    show('profile-info', true);
-  } else {
-    show('profile-info', false);
+  list.scrollTop = 0;
+  showSelection();
+}
+$('profile-prev').onclick = () => { profilePage--; renderProfilePage(); };
+$('profile-next').onclick = () => { profilePage++; renderProfilePage(); };
+async function refreshProfiles(value = loginId, focusId = null) {
+  await loadProfiles();
+  const profiles = profileState.profiles;
+  loginId = value || profiles.find(item => item.desktop_default)?.id || '';
+  if (focusId !== null) {
+    const index = profiles.findIndex(item => item.id === (focusId || loginId));
+    profilePage = Math.max(0, Math.floor(index / profilesPerPage));
+  }
+  renderProfilePage();
+  if (focusId) {
+    const index = profiles.findIndex(item => item.id === focusId);
+    if (index >= 0) $('profile-list').children[index % profilesPerPage]?.scrollIntoView({block:'nearest'});
+  }
+  const selected = profiles.find(p => p.id === currentOptions().profile_id);
+  if (activeResult && selected) {
+    activeResult.profile_relative_source = selected.easyspider_relative_path;
+    showSync(activeResult);
+  }
+  const list = $('active-logins');
+  list.replaceChildren();
+  for (const entry of profileState.active_manual_browsers) {
+    const row = document.createElement('div');
+    row.className = 'profile-item';
+    const name = profileState.profiles.find(p => p.id === entry.profile_id)?.name || entry.profile_name;
+    const button = textElement('button','关闭浏览器','secondary');
+    button.onclick = () => profileOperation(button, async () => {
+      await api('/api/browser/close', {profile_id:entry.profile_id});
+      await refreshProfiles();
+    });
+    row.append(textElement('span',name + ' · ' + new URL(entry.url).hostname),button);
+    list.append(row);
   }
 }
-async function refreshProfiles(customNotice = '') {
+async function profileOperation(button, action) {
+  button.disabled = true;
+  error();
+  $('profile-info').textContent = '';
+  try { await action(); }
+  catch (exc) { error(exc.message); }
+  finally {
+    button.disabled = false;
+    if (button === $('open-profile-browser')) button.disabled = !canOpenProfile();
+  }
+}
+function editProfile(item = null) {
+  editingId = item?.id || '';
+  $('profile-edit-error').textContent = '';
+  $('profile-form-title').textContent = item ? '编辑文件夹' : '新建文件夹';
+  $('profile-name-label').textContent = item && !item.removable ? '显示名称（保留原目录路径）' : '文件夹名称';
+  $('profile-name').value = item?.name || '';
+  $('profile-description').value = item?.description || '';
+  $('save-profile').textContent = item ? '保存修改' : '创建';
+  $('profile-form-dialog').showModal();
+  $('profile-name').select();
+}
+$('create-profile').onclick = () => editProfile();
+$('cancel-profile').onclick = () => $('profile-form-dialog').close();
+$('profile-editor').onsubmit = async event => {
+  event.preventDefault();
+  const id = editingId;
+  const payload = {name:$('profile-name').value.trim(), description:$('profile-description').value.trim()};
+  if (id) payload.profile_id = id;
+  $('save-profile').disabled = true;
   try {
-    const res = await fetch('/api/profiles');
-    if (!res.ok) return;
-    renderProfiles(await res.json(), customNotice);
-  } catch (_) {}
+    const result = await api('/api/profiles/' + (id ? 'rename' : 'create'), payload);
+    $('profile-form-dialog').close();
+    $('profile-info').textContent = $('profile-error').textContent = '';
+    await refreshProfiles(id ? loginId : result.profile_id, result.profile_id);
+  } catch (exc) {
+    if ($('profile-form-dialog').open) $('profile-edit-error').textContent = exc.message;
+    else error(exc.message);
+  } finally { $('save-profile').disabled = false; }
+};
+function confirmDeleteProfile(item) {
+  deletingId = item.id;
+  $('delete-profile-name').textContent = item.name;
+  $('delete-profile-path').textContent = item.easyspider_relative_path;
+  $('profile-delete-error').textContent = '';
+  $('profile-delete-dialog').showModal();
 }
+$('cancel-profile-delete').onclick = () => $('profile-delete-dialog').close();
+$('confirm-profile-delete').onclick = async () => {
+  const id = deletingId;
+  $('confirm-profile-delete').disabled = true;
+  try {
+    await api('/api/profiles/delete',{profile_id:id,confirm:true});
+    $('profile-delete-dialog').close();
+    await refreshProfiles(loginId === id ? '' : loginId);
+    $('profile-error').textContent = '';
+    $('profile-info').textContent = '已移到本地回收目录。' +
+      (currentOptions().profile_id === id ? '请在本任务选项中重新选择用户信息。' : '');
+  } catch (exc) {
+    if ($('profile-delete-dialog').open) $('profile-delete-error').textContent = exc.message;
+    else error(exc.message);
+  } finally { $('confirm-profile-delete').disabled = false; }
+};
+$('profile-url').oninput = () => { $('open-profile-browser').disabled = !canOpenProfile(); };
 function fillTable(id, rows) {
   const table = $(id); table.replaceChildren(); if (!rows.length) return;
   const columns = Object.keys(rows[0]);
@@ -477,6 +767,16 @@ function fillTable(id, rows) {
   });
 }
 function formatFailureReasons(result) {
+  const run = result.replay;
+  if (run?.timed_out) {
+    const duration = run.timeout_seconds ? '（' + run.timeout_seconds + ' 秒）' : '';
+    return run.executor_started === false ?
+      '原生执行器启动超时' + duration + '，尚未开始执行流程。请检查 Python 环境和执行日志。' :
+      '隔离回放超时' + duration + '，已停止执行。请检查网页和执行日志，重试前确认有无已提交的操作。';
+  }
+  if (run?.verification_page) {
+    return '失败页面的标题提示网站可能需要人工验证。请在“站点登录”中完成验证，并为任务选择同一份用户信息后重试。';
+  }
   const parts = [];
   const errs = result.replay_verdict?.errors || result.replay?.errors || [];
   const silents = result.replay_verdict?.silent_failure_reasons || [];
@@ -505,9 +805,28 @@ function renderRepairSummary(report) {
     lines.push(`AI 回放修复未通过验证（模式：${mode}，共 ${report.rounds_used} 轮，已保留原流程）`);
     if (diag.root_step_id) lines.push(`根因定位：${diag.root_step_id}${diag.summary ? ' · ' + diag.summary : ''}`);
   }
+  if (report.exploration_count) {
+    lines.push('故障探索 ' + report.exploration_count + ' 次，共 ' + report.exploration_steps + ' 步');
+  }
   for (const d of report.decisions || []) {
     const suggestion = d.suggested_level ? 'AI 建议 L' + d.suggested_level + '，' : '';
     lines.push(`${d.root_step_id || '诊断'} · ${suggestion}程序选择 ${d.level} · ${d.reason}`);
+  }
+  for (const round of report.rounds || []) {
+    if (round.reused_exploration) {
+      lines.push('第 ' + round.round + ' 轮复用第 ' + round.reused_exploration + ' 轮的探索记录');
+    }
+    const exp = round.exploration;
+    if (!exp) continue;
+    lines.push(`第 ${round.round} 轮故障探索 · ${exp.steps} 步 · ${exp.stop}`);
+    if (exp.summary) lines.push(exp.summary);
+    if (exp.evidence_ids?.length) lines.push('总结引用 ' + exp.evidence_ids.join('、'));
+    if (exp.unverified?.length) lines.push('待核实 · ' + exp.unverified.join('、'));
+    const blocked = Object.entries(exp.blocked || {}).map(([type, count]) => type + ' ' + count + ' 次');
+    if (blocked.length) lines.push('已拦截 · ' + blocked.join('、'));
+    for (const event of exp.transitions || []) {
+      lines.push([event.event_id, event.action, event.target, ...(event.revealed || [])].filter(Boolean).join(' · '));
+    }
   }
   if (report.stop_reason) lines.push(report.stop_reason);
   if (report.model_calls != null) lines.push('模型请求 ' + report.model_calls + ' 次');
@@ -524,6 +843,9 @@ function renderResult(result) {
       [stage.intent, stage.requires, stage.expected].filter(Boolean).join(' · ')));
     $('preflight-content').replaceChildren(textElement('p', p.summary),list,
       textElement('p', '预探索结束原因 · ' + p.observations.stop, 'hint'));
+    const blocked = Object.entries(p.observations.blocked || {}).filter(([reason]) => reason !== '其他资源');
+    if (blocked.length) $('preflight-content').append(textElement('p',
+      '预探索拦截记录 · ' + blocked.map(([reason, count]) => reason + ' ' + count + ' 次').join('，'), 'hint'));
   }
   if ($('verification')) {
     $('verification').textContent = result.verification === 'repaired_and_replayed' ?
@@ -546,17 +868,19 @@ function renderResult(result) {
   show('result-card');
   window.WorkflowEditor?.render(result);
 }
-function hydrate(state) {
+function hydrate(state, {keepProgress = false} = {}) {
   taskOptions = state.advanced || globalOptions();
   messages = state.messages || [];
   latestPlan = state.plan || null;
   revision = state.revision || 0;
   stateStatus = state.status;
-  syncAttachedFromMap(state.attached_inputs || state.plan?.inputs || {});
-  $('status').textContent = statusLabel(state.status);
-  renderMessages(messages);
-  show('progress-card', stateStatus === 'running' || stateStatus === 'awaiting_login' ||
-    stateStatus === 'error' || stateStatus === 'closed');
+  syncSessionInputs(state);
+  if (!keepProgress) {
+    renderMessages(messages);
+    show('progress-card', stateStatus === 'running' || stateStatus === 'awaiting_login' ||
+      stateStatus === 'error' || stateStatus === 'closed');
+    if (progressVisible()) renderProgress(state, true);
+  }
   show('login-card', stateStatus === 'awaiting_login');
   show('result-card', stateStatus === 'preview' || stateStatus === 'saved');
   show('saved-card', stateStatus === 'saved');
@@ -565,16 +889,16 @@ function hydrate(state) {
   if (stateStatus === 'saved') {
     $('saved-path').textContent = state.file;
   }
-  if (stateStatus === 'error' || stateStatus === 'closed') error(state.error);
   if (stateStatus === 'preview' && state.auto_replay_pending && !busy) {
     void replayTask(true);
   }
-  if (stateStatus === 'running' || stateStatus === 'planning' || stateStatus === 'awaiting_login') {
-    timer = setInterval(poll, 1200);
-    poll();
-  }
   updateControls();
   window.WorkflowEditor?.receive(state);
+  if (progressVisible() && !keepProgress) jumpToLatest();
+  if (stateStatus === 'running' || stateStatus === 'planning' || stateStatus === 'awaiting_login') {
+    clearTimeout(timer);
+    timer = setTimeout(poll, 1200);
+  }
 }
 async function sendMessage() {
   const epoch = conversationEpoch;
@@ -582,10 +906,7 @@ async function sendMessage() {
   const limit = config.max_user_message_chars;
   if (!message) return error('请输入流程需求或修改意见');
   if (charCount(message) > limit) return error(`每条消息最多 ${limit} 字`);
-  if (window.WorkflowEditor?.hasTask()) {
-    await window.WorkflowEditor.proposeFromChat(message);
-    $('chat-input').value = ''; updateControls(); return;
-  }
+  if (window.WorkflowEditor?.hasTask()) return;
   if (revision >= config.max_plan_turns) return error('本次对话已到轮数上限');
   error(); busy = true; updateControls();
   renderMessages([...messages, {role:'user', content:message}]);
@@ -597,8 +918,8 @@ async function sendMessage() {
     session = data.session; sessionStorage.setItem('ai_rpa_session', session);
     taskOptions = data.advanced;
     messages = data.messages; latestPlan = data.plan; revision = data.revision;
-    if (data.attached_inputs) syncAttachedFromMap(data.attached_inputs);
     stateStatus = latestPlan.needs_clarification ? 'clarifying' : 'planned';
+    syncSessionInputs(data);
     $('chat-input').value = '';
     ['progress-card','result-card','saved-card'].forEach(id => show(id, false));
     renderMessages(messages);
@@ -617,10 +938,11 @@ async function poll() {
     const state = await res.json();
     if (pollingSession !== session) return;
     if (!res.ok) throw new Error(state.error);
+    // Sample just before changing the layout, including when a login prompt or the result arrives.
+    const follow = atBottom(document.scrollingElement);
     stateStatus = state.status;
     show('login-card', stateStatus === 'awaiting_login');
-    if ((stateStatus === 'planned' || stateStatus === 'clarifying') && timer) {
-      clearInterval(timer); timer = null;
+    if (stateStatus === 'planned' || stateStatus === 'clarifying') {
       if (state.revision !== revision) {
         messages = state.messages || [];
         latestPlan = state.plan;
@@ -628,30 +950,29 @@ async function poll() {
         renderMessages(messages);
       }
     }
-    $('status').textContent = statusLabel(state.status);
-    $('events').replaceChildren();
-    (state.events || []).forEach(event => $('events').append(textElement('li', event)));
+    if (progressVisible()) renderProgress(state);
     if (state.advanced) taskOptions = state.advanced;
-    if (stateStatus === 'preview' || stateStatus === 'saved') {
-      clearInterval(timer); timer = null;
+    if (resultReady()) {
+      syncSessionInputs(state);
       renderResult(state.result);
       if (stateStatus === 'saved') {
         show('saved-card');
         $('saved-path').textContent = state.file;
       }
-      $('result-card').scrollIntoView({behavior:'smooth'});
-      if (stateStatus === 'preview' && state.auto_replay_pending && !replayInFlight) {
-        await replayTask(true);
-        return;
-      }
-    } else if (stateStatus === 'error' || stateStatus === 'closed') {
-      clearInterval(timer); timer = null; error(state.error);
     }
     updateControls();
     window.WorkflowEditor?.receive(state);
+    if (progressVisible() && follow) jumpToLatest();
+    else updateJumpButton();
+    if (stateStatus === 'preview' && state.auto_replay_pending && !replayInFlight) {
+      await replayTask(true);
+    } else if (['running', 'planning', 'awaiting_login'].includes(stateStatus)) {
+      // Schedule only after the previous response, so a slow poll cannot rewind the timeline.
+      timer = setTimeout(poll, 1200);
+    }
   } catch (exc) {
     if (pollingSession !== session) return;
-    clearInterval(timer); timer = null; error(exc.message);
+    clearTimeout(timer); timer = null; error(exc.message);
   }
 }
 
@@ -686,7 +1007,7 @@ $('enter-chat').onclick = () => {
   initialCredentials = null;
   $('setup-card').close();
   updateControls();
-  $('chat-input').focus();
+  $(resultReady() ? 'edit-message' : 'chat-input').focus();
 };
 let initialCredentials;
 $('setup-card').addEventListener('close', () => {
@@ -717,9 +1038,10 @@ $('new-task').onclick = async () => {
   activeResult = null;
   $('edit-message').value = '';
   conversationEpoch += 1;
-  clearInterval(timer); timer = null; session = null; sessionStorage.removeItem('ai_rpa_session');
+  clearTimeout(timer); timer = null; session = null; sessionStorage.removeItem('ai_rpa_session');
   taskOptions = null;
   messages = []; latestPlan = null; revision = 0; stateStatus = 'new'; busy = false;
+  attachmentKey = ''; boundInputs = {}; plannedInputs = {}; templateSlots = {};
   attachedInputs = {}; renderAttachedInputs();
   if ($('upload-hint')) $('upload-hint').textContent = '';
   $('chat-input').value = ''; error(); renderMessages(messages);
@@ -727,83 +1049,56 @@ $('new-task').onclick = async () => {
   window.WorkflowEditor?.clear();
   updateControls(); $('chat-input').focus();
 };
-if ($('toggle-profile-browser')) {
-  $('toggle-profile-browser').onclick = () => {
-    $('profile-error').textContent = '';
-    if (latestPlan?.start_url) $('profile-url').value = latestPlan.start_url;
-    $('profile-browser-card').showModal();
-    refreshProfiles();
-  };
-}
-if ($('open-profile-browser')) {
-  $('open-profile-browser').onclick = async () => {
-    const url = $('profile-url').value.trim();
-    if (!url) return error('请先输入需要预登录的目标站点网址');
-    error(); $('open-profile-browser').disabled = true;
-    try {
-      const info = await api('/api/browser/open', {url});
-      const note = info.already_open ? '该站点的预登录浏览器已在运行中：' : '已使用EasySpider 用户信息打开 Chrome：';
-      await refreshProfiles(note);
-    } catch (exc) { error(exc.message); }
-    finally { $('open-profile-browser').disabled = false; }
-  };
-}
-if ($('close-profile-browser')) {
-  $('close-profile-browser').onclick = async () => {
-    error(); $('close-profile-browser').disabled = true;
-    let notice = '';
-    try {
-      await api('/api/browser/close', {});
-      notice = '预登录浏览器已关闭，登录状态已保存在本地用户信息目录，现在可以进入对话让 AI 设计流程。';
-    } catch (exc) { error(exc.message); }
-    finally { await refreshProfiles(notice); }
-  };
-}
-if ($('refresh-profiles')) {
-  $('refresh-profiles').onclick = () => refreshProfiles();
-}
-if ($('profile-url')) {
-  $('profile-url').onkeydown = event => {
-    if (event.key === 'Enter') { event.preventDefault(); $('open-profile-browser').click(); }
-  };
-}
+$('toggle-profile-browser').onclick = async () => {
+  $('profile-error').textContent = $('profile-info').textContent = '';
+  if (latestPlan?.start_url) $('profile-url').value = latestPlan.start_url;
+  $('profile-browser-card').showModal();
+  try { await refreshProfiles(currentOptions().profile_id, currentOptions().profile_id); }
+  catch (exc) { error(exc.message); }
+};
+$('open-profile-browser').onclick = () => profileOperation($('open-profile-browser'), async () => {
+  const url = $('profile-url').value.trim();
+  const opened = await api('/api/browser/open', {url, profile_id:loginId});
+  await refreshProfiles(opened.profile_id, opened.profile_id);
+});
+$('refresh-profiles').onclick = () => profileOperation($('refresh-profiles'), () => refreshProfiles());
+$('profile-url').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); $('open-profile-browser').click(); }
+};
 if ($('upload-excel') && $('excel-file-input')) {
   $('upload-excel').onclick = () => $('excel-file-input').click();
   $('excel-file-input').onchange = async event => {
-    const file = event.target.files && event.target.files[0];
+    const files = Array.from(event.target.files);
     event.target.value = '';
-    if (!file) return;
+    if (!files.length) return;
     error(); uploadingFile = true; updateControls();
-    if ($('upload-hint')) $('upload-hint').textContent = `正在上传并解析 ${file.name}…`;
+    const saved = [], failed = [];
     try {
-      const content_base64 = await readFileAsBase64(file);
-      const otherAliases = Object.entries(attachedInputs)
-        .filter(([, v]) => v.filename !== file.name)
-        .map(([k]) => k);
-      const data = await api('/api/inputs/upload', {
-        filename: file.name,
-        content_base64,
-        existing_aliases: otherAliases,
-      });
-      // Replace existing attachment if same filename was re-uploaded.
-      for (const [k, v] of Object.entries(attachedInputs)) {
-        if (v.filename === data.filename) delete attachedInputs[k];
+      for (const file of files) {
+        $('upload-hint').textContent = `正在上传并解析 ${file.name}…`;
+        try {
+          const {alias, filename, columns, row_count} = await api('/api/inputs/upload', {
+            filename:file.name, content_base64:await readFileAsBase64(file),
+            existing_aliases:Object.keys(attachedInputs),
+          });
+          // Uploading a missing original by name restores it under its existing alias.
+          const existing = Object.entries(attachedInputs).filter(([, item]) => item.filename === filename);
+          if (existing.length) {
+            for (const [, item] of existing) Object.assign(item, {columns, row_count});
+            saved.push(filename + '（已恢复原表）');
+          } else {
+            attachTable({filename, alias, columns, row_count});
+            saved.push(file.name === filename ? filename : `${file.name}（另存为 ${filename}）`);
+          }
+          renderAttachedInputs();
+        } catch (exc) {
+          failed.push(`${file.name} 上传失败，${exc.message}`);
+        }
       }
-      attachedInputs[data.alias] = {
-        filename: data.filename,
-        alias: data.alias,
-        columns: data.columns || [],
-        row_count: data.row_count ?? 0,
-      };
-      renderAttachedInputs();
-      if ($('upload-hint')) {
-        $('upload-hint').textContent =
-          `已保存到 inputs/${data.filename}（${data.row_count} 行，${(data.columns || []).length} 列）`;
-      }
-      await refreshInputs();
-    } catch (exc) {
-      if ($('upload-hint')) $('upload-hint').textContent = '';
-      error(exc.message);
+      if (saved.length) await refreshInputs();
+      $('upload-hint').textContent = [
+        saved.length ? '已附加 ' + saved.join('、') : '', ...failed
+      ].filter(Boolean).join('。');
     } finally {
       uploadingFile = false; updateControls();
     }
@@ -821,14 +1116,14 @@ if ($('existing-input-select')) {
     }
     const found = availableInputs.find(item => item.filename === filename);
     if (found?.error) return error(`表格 ${filename} 解析失败：${found.error}`);
-    const alias = pickUnusedAlias(found?.alias || filename.replace(/\.[^.]+$/, ''), new Set(Object.keys(attachedInputs)));
-    attachedInputs[alias] = {
+    const alias = attachTable({
       filename,
-      alias,
+      alias:found?.alias || filename.replace(/\.[^.]+$/, ''),
       columns: found?.columns || [],
       row_count: found?.row_count ?? null,
-    };
+    });
     renderAttachedInputs();
+    updateControls();
     if ($('upload-hint')) {
       $('upload-hint').textContent = `已附加已有表格 inputs/${filename}（别名 ${alias}）`;
     }
@@ -847,9 +1142,13 @@ $('run').onclick = async () => {
     if (advanced.auto_replay && !window.confirm('已开启测试环境自动回放。确认可在当前站点执行全部循环和可能的提交？')) return;
     await api('/api/run', {session, advanced, ...credentials()});
     if (epoch !== conversationEpoch) return;
+    const follow = atBottom(document.scrollingElement);
     stateStatus = 'running'; show('progress-card');
-    $('status').textContent = '正在启动浏览器…';
-    timer = setInterval(poll, 1200); await poll();
+    renderProgress({status:stateStatus}, true);
+    busy = false; updateControls();
+    if (follow) jumpToLatest();
+    else updateJumpButton();
+    await poll();
   } catch (exc) { if (epoch === conversationEpoch) error(exc.message); }
   finally { if (epoch === conversationEpoch) { busy = false; updateControls(); } }
 };
@@ -868,27 +1167,35 @@ $('cancel-login').onclick = async () => {
 let replayInFlight = false;
 $('replay').onclick = () => replayTask(false);
 async function replayTask(automatic) {
-  if (replayInFlight) return;
+  if (replayInFlight || (busy && !automatic)) return;
   if (!automatic && (activeResult?.source_id != null || ['offline','sample'].includes(currentOptions().write_policy)) &&
       !window.confirm('完整回放将在线操作全部记录，可能真实提交。继续执行吗？')) return;
   replayInFlight = true;
   busy = true; updateControls();
-  error(); $('replay').disabled = true; if ($('repair')) $('repair').disabled = true;
+  error();
+  const button = $('replay'), idleLabel = button.textContent;
+  const previous = $('verification').textContent;
+  $('verification').textContent = '正在隔离回放。你可以查看流程图，回放结束后可编辑、保存或同步。';
+  const started = performance.now();
+  const updateElapsed = () => {
+    button.textContent = '回放中 · ' + Math.floor((performance.now() - started) / 1000) + ' 秒';
+  };
+  updateElapsed();
+  const clock = setInterval(updateElapsed, 1000);
   try {
     const data = await api('/api/replay', {session, automatic, headless:false, ...credentials()});
-    hydrate(data.state);
-    if (data.verdict && !data.verdict.passed) {
-      const reasons = [...(data.verdict.errors || []), ...(data.verdict.silent_failure_reasons || [])];
-      error('回放失败：' + (reasons.join('；') || '未通过验证'));
-    } else if (!data.execution.ok) {
-      error('回放失败：' + data.execution.errors.join('；'));
+    hydrate(data.state, {keepProgress:automatic && progressVisible()});
+    if ((data.verdict && !data.verdict.passed) || !data.execution.ok) {
+      error('回放失败：' + formatFailureReasons(data.state.result));
     }
-  } catch (exc) { error(exc.message); }
-  finally {
+  } catch (exc) {
+    $('verification').textContent = previous;
+    error(exc.message);
+  } finally {
+    clearInterval(clock);
+    button.textContent = idleLabel;
     replayInFlight = false;
     busy = false; updateControls();
-    $('replay').disabled = false;
-    if ($('repair')) $('repair').disabled = false;
   }
 }
 if ($('repair')) {

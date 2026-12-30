@@ -138,6 +138,21 @@ div.node:hover {
     margin: 20px;
 }
 
+.node-explanation {
+    margin-top: 12px;
+    padding: 10px;
+    background: #f4f8fc;
+    border-left: 3px solid #2f8fce;
+}
+
+.node-explanation label {
+    font-weight: 600;
+}
+
+.node-explanation small {
+    color: #667;
+}
+
 .Modify input {
     font-size: 17px !important;
 }

@@ -272,4 +272,42 @@ async function launchBrowser({executablePath, profile, mobile=false, extensions=
         return driver;
     } catch(error) {if(context)await context.close();if(temporary)fs.rmSync(profile,{recursive:true,force:true});throw error;}
 }
-module.exports={launchBrowser,By,Key,Select,Browser,Element,until:{elementIsEnabled:element=>()=>element.isEnabled()}};
+// The designer previews only the first row of a loop. Recorder allXPaths are never executed.
+function trialTarget(params, parent = null) {
+    const fixed = params.loopType == 2;
+    const xpath = fixed ? params.pathList.split("\n")[0].trim() : (params.relativeXPath ?? params.xpath);
+    const paths = fixed ? params.pathListFallbackXPaths?.[0] : params.fallbackXPaths;
+    if (xpath.includes("point(")) return {iframe: params.iframe, id: -1, xpath: "//body"};
+    return {
+        iframe: params.iframe, id: -1, xpath, fallbackXPaths: paths || [],
+        parent: parent ? trialTarget(parent) : null
+    };
+}
+
+async function findTrialTarget(driver, info) {
+    const {xpath, iframe} = info;
+    await driver.switchTo().defaultContent();
+    async function first(primary, paths, prefix = "") {
+        const candidates = [primary, ...paths.filter(p => typeof p === "string" && p.trim())];
+        for (const [index, path] of candidates.entries()) {
+            const value = prefix ? prefix + path.replace(/^\./, "") : path;
+            try {
+                const element = iframe
+                    ? await driver.findInFrames(By.xpath(value))
+                    : await driver.findElement(By.xpath(value));
+                return {element, value};
+            } catch (err) {
+                if (err.name !== "NoSuchElementError" || index === candidates.length - 1) throw err;
+            }
+        }
+    }
+    let prefix = "";
+    if (info.parent) {
+        const root = await first(info.parent.xpath, info.parent.fallbackXPaths || []);
+        if (!xpath) return root.element;
+        prefix = "(" + root.value + ")[1]";
+    }
+    return (await first(xpath, info.fallbackXPaths || [], prefix)).element;
+}
+
+module.exports={launchBrowser,trialTarget,findTrialTarget,By,Key,Select,Browser,Element,until:{elementIsEnabled:element=>()=>element.isEnabled()}};

@@ -55,14 +55,14 @@ def build_memory_prompt(keep_recent_max=6):
 MEMORY_PROMPT = build_memory_prompt(6)
 
 ACTIONS = {'inspect_xpath', 'evaluate', 'click', 'input', 'keypress', 'observe',
-           'finish', 'select', 'hover', 'scroll', 'wait'}
+           'finish', 'select', 'hover', 'scroll', 'wait', 'inspect_frame'}
 ALIASES = {'script': 'evaluate', 'execute_script': 'evaluate', 'execute_js': 'evaluate',
            'fill': 'input', 'type': 'input', 'press': 'keypress'}
 KEYS = ('PAGE_DOWN', 'PAGE_UP', 'END', 'HOME', 'RIGHT', 'LEFT', 'TAB', 'ENTER')
 MEMORY_FIELDS = {'keep_recent', 'working_summary', 'draft_patch'}
 
 INSPECT_XPATH_JS = r"""
-const xpath = arguments[0];
+const primary = arguments[0], alternatives = arguments[2] || [];
 const scopeXPaths = Array.isArray(arguments[1]) ? arguments[1] : [];
 const attrNames = ['id','name','type','role','aria-label','data-field','data-row-key','data-saved','placeholder','href','class'];
 function serializeNode(node, scopeIndex) {
@@ -105,6 +105,8 @@ function serializeNode(node, scopeIndex) {
   if (scopeIndex !== null && scopeIndex !== undefined) fallback.scope_index = scopeIndex;
   return fallback;
 }
+function inspect(xpath) {
+const groups = [];
 if (!scopeXPaths.length) {
   const snapshot = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
   const elements = [];
@@ -112,7 +114,8 @@ if (!scopeXPaths.length) {
   for (let i = 0; i < limit; i++) {
     elements.push(serializeNode(snapshot.snapshotItem(i), null));
   }
-  return {count: snapshot.snapshotLength, source: 'live', elements};
+  groups.push(Array.from({length:snapshot.snapshotLength}, (_,i)=>snapshot.snapshotItem(i)));
+  return {groups, count: snapshot.snapshotLength, source: 'live', elements};
 }
 const MAX_SCOPES = 500;
 const PER_SCOPE_PREVIEW_LIMIT = 20;
@@ -147,6 +150,7 @@ let allEqOne = checkedCount > 0;
 for (let si = 0; si < checkedCount; si++) {
   const snap = document.evaluate(xpath, roots[si], null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
   const c = snap.snapshotLength;
+  groups.push(Array.from({length:c}, (_,i)=>snap.snapshotItem(i)));
   if (si < PER_SCOPE_PREVIEW_LIMIT) perScopeCounts.push(c);
   if (c < 1) allGeOne = false;
   if (c !== 1) {
@@ -159,6 +163,7 @@ for (let si = 0; si < checkedCount; si++) {
   }
 }
 const out = {
+  groups,
   count: totalMatches,
   scope_count: totalScopeCount,
   checked_scope_count: checkedCount,
@@ -172,6 +177,32 @@ const out = {
 };
 if (nonUniqueSamples.length) out.non_unique_samples = nonUniqueSamples;
 return out;
+}
+function query(xpath) {
+  try { return inspect(xpath); }
+  catch (e) {
+    if (!alternatives.length) throw e;
+    return {groups:[],count:0,elements:[],source:'live',error:String(e.message).slice(0,300)};
+  }
+}
+const {groups, ...result} = query(primary);
+if (alternatives.length) {
+  result.xpath = primary;
+  result.fallback_results = alternatives.map(xpath => {
+    const {groups:rows, ...other} = query(xpath);
+    const same_count = !result.error && !other.error && groups.length === rows.length &&
+      groups.every((g,i)=>g.length === rows[i].length);
+    const same_elements = result.count > 0 && same_count && groups.every((g,i)=>{
+      const set = new Set(rows[i]);
+      return g.every(n=>n.nodeType===1 && set.has(n));
+    });
+    const same_order = same_elements && groups.every((g,i)=>g.every((n,j)=>n===rows[i][j]));
+    const equivalent = same_order && result.count>0 && !result.partial &&
+      result.all_at_least_one_in_scope !== false && xpath !== primary;
+    return {xpath,...other,same_count,same_elements,same_order,equivalent};
+  });
+}
+return result;
 """
 
 
@@ -219,6 +250,10 @@ def normalize_action(decision):
                          '。流程节点必须放在finish.workflow.steps内')
     action = {k: v for k, v in decision.items() if k != 'op' and k not in MEMORY_FIELDS}
     action['action'] = kind
+    if "frame_path" in action or "framePath" in action:
+        raise ValueError("探索动作请使用 frame_id 指定目标文档")
+    if "frame_id" in action and (not isinstance(action["frame_id"], str) or not action["frame_id"]):
+        raise ValueError("frame_id 必须是观察中的有效编号")
     if kind in {'evaluate', 'scroll'}:
         _text(action, 'code')
     if kind in {'inspect_xpath', 'click', 'input', 'keypress', 'select', 'hover'}:
@@ -266,9 +301,15 @@ def normalize_action(decision):
     return action
 
 
-def execute_action(driver, action):
+def execute_action(driver, action, *, display=None):
     """Execute a validated exploration action against the live browser."""
     kind = action['action']
+    fid = action.get("frame_id")
+    if fid and fid != "MAIN":
+        resolved = getattr(driver, "frame_resolution", None)
+        if (not getattr(driver, "_active_frame_path", None) or not resolved
+                or resolved[-1].get("frame_id") != fid):
+            raise ValueError("请先进入对应 frame_id 的文档")
     if kind == 'observe':
         return {'observed': True}
     if kind in {'evaluate', 'scroll'}:
@@ -280,18 +321,31 @@ def execute_action(driver, action):
         deadline = time.monotonic() + action['timeout']
         while True:
             result = (driver.execute_script(action['code']) if action.get('code') else
-                      bool(driver.find_elements(By.XPATH, action['xpath'])))
+                      any(driver.find_elements(By.XPATH, path)
+                          for path in [action['xpath'], *action.get('fallback_xpaths', [])]))
             if result:
                 return {'ready': True, 'result': result}
             if time.monotonic() >= deadline:
                 raise TimeoutError('wait条件在指定时间内未就绪')
             time.sleep(.1)
     if kind == 'inspect_xpath':
-        return driver.execute_script(INSPECT_XPATH_JS, action['xpath'], action.get('scope_xpaths') or [])
+        return driver.execute_script(INSPECT_XPATH_JS, action['xpath'], action.get('scope_xpaths') or [], action.get('fallback_xpaths') or [])
     elements = driver.find_elements(By.XPATH, action['xpath'])
     if len(elements) != 1:
         raise ValueError(f'动作XPath须唯一匹配，实际{len(elements)}')
     element = elements[0]
+    # Read the caption before navigation, without changing tool results or model history.
+    if display is not None and kind != "keypress":
+        try:
+            display["label"] = driver.execute_script("""
+                const el = arguments[0];
+                const name = el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+                  (el.matches('button,a,summary,[role=button],[role=tab]') && !el.isContentEditable
+                    ? el.innerText : '');
+                return name && name.length <= 40 ? name : '';
+            """, element)
+        except Exception:
+            pass  # A missing or stale label must never prevent the action.
     if kind == 'click':
         handles = set(driver.window_handles)
         element.click()

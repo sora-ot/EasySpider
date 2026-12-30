@@ -8,7 +8,7 @@ const {
     session,
 } = require("electron");
 app.commandLine.appendSwitch("--disable-http-cache");
-const {launchBrowser, By, Key, until, Select} = require("./playwright_browser");
+const {launchBrowser, By, Key, until, Select, trialTarget, findTrialTarget} = require("./playwright_browser");
 const {rootCertificates} = require("tls");
 const {exit} = require("process");
 const os = require("os");
@@ -202,7 +202,7 @@ function createWindow() {
     // Create the browser window.
     mainWindow = new BrowserWindow({
         width: 600,
-        height: 800,
+        height: Math.min(800, screen.getPrimaryDisplay().workAreaSize.height),
         webPreferences: {
             preload: path.join(__dirname, "src/js/preload.js"),
         },
@@ -379,7 +379,9 @@ async function findElementAcrossAllWindows(
                 current_handle = h;
                 console.log("Switch to handle: ", h);
             }
-            element = await findElement(driver, By.xpath, xpath, iframe);
+            element = msg.parent?.xpath || msg.fallbackXPaths?.length
+                ? await findTrialTarget(driver, msg)
+                : await findElement(driver, By.xpath, xpath, iframe);
             break;
         } catch (error) {
             console.log("len", len);
@@ -520,66 +522,26 @@ async function beginInvoke(msg, ws) {
             let parameters = node.parameters;
             //下面是让浏览器自动滚动到元素位置
             if (option == 2 || option == 4 || option == 6 || option == 7) {
-                let xpath = parameters.xpath;
-                let parent_node = JSON.parse(msg.message.parentNode);
-                if (parameters.useLoop && option != 4 && option != 6) {
-                    let parent_xpath = parent_node.parameters.xpath;
-                    if (parent_node.parameters.loopType == 2) {
-                        parent_xpath = parent_node.parameters.pathList
-                            .split("\n")[0]
-                            .trim();
-                    }
-                    xpath = parent_xpath + xpath;
-                }
-                if (xpath.includes("point(")) {
-                    xpath = "//body";
-                }
-                let elementInfo = {iframe: parameters.iframe, xpath: xpath, id: -1};
+                const parent = parameters.useLoop && option != 4 && option != 6
+                    ? JSON.parse(msg.message.parentNode).parameters : null;
+                let elementInfo = trialTarget(parameters, parent);
                 //用于跳转到元素位置
                 let element = await findElementAcrossAllWindows(elementInfo);
             } else if (option == 3) {
                 let params = parameters.params; //所有的提取数据参数
                 let param = params[0];
-                let xpath = param.relativeXPath;
-                if (param.relative) {
-                    let parent_node = JSON.parse(msg.message.parentNode);
-                    let parent_xpath = parent_node.parameters.xpath;
-                    if (parent_node.parameters.loopType == 2) {
-                        parent_xpath = parent_node.parameters.pathList
-                            .split("\n")[0]
-                            .trim();
-                    }
-                    xpath = parent_xpath + xpath;
-                }
-                let elementInfo = {iframe: param.iframe, xpath: xpath, id: -1};
+                let elementInfo = trialTarget(param, param.relative ? JSON.parse(msg.message.parentNode).parameters : null);
                 let element = await findElementAcrossAllWindows(elementInfo);
             } else if (option == 11) {
                 let params = parameters.params; //所有的提取数据参数
                 let i = parameters.index;
                 let param = params[i];
-                let xpath = param.relativeXPath;
-                if (param.relative) {
-                    let parent_node = JSON.parse(msg.message.parentNode);
-                    let parent_xpath = parent_node.parameters.xpath;
-                    if (parent_node.parameters.loopType == 2) {
-                        parent_xpath = parent_node.parameters.pathList
-                            .split("\n")[0]
-                            .trim();
-                    }
-                    xpath = parent_xpath + xpath;
-                }
-                let elementInfo = {iframe: param.iframe, xpath: xpath, id: -1};
+                let elementInfo = trialTarget(param, param.relative ? JSON.parse(msg.message.parentNode).parameters : null);
                 let element = await findElementAcrossAllWindows(elementInfo);
             } else if (option == 8) {
                 let loopType = parameters.loopType;
                 if (loopType <= 2) {
-                    let xpath = "";
-                    if (loopType <= 1) {
-                        xpath = parameters.xpath;
-                    } else if (loopType == 2) {
-                        xpath = parameters.pathList.split("\n")[0].trim();
-                    }
-                    let elementInfo = {iframe: parameters.iframe, xpath: xpath, id: -1};
+                    let elementInfo = trialTarget(parameters);
                     let element = await findElementAcrossAllWindows(elementInfo);
                 } else if (loopType == 5) {
                     //JavaScript命令返回值
@@ -619,17 +581,7 @@ async function beginInvoke(msg, ws) {
                     let element = await driver.findElement(By.tagName("body"));
                     if (condition == 7) {
                         let parent_node = JSON.parse(msg.message.parentNode);
-                        let parent_xpath = parent_node.parameters.xpath;
-                        if (parent_node.parameters.loopType == 2) {
-                            parent_xpath = parent_node.parameters.pathList
-                                .split("\n")[0]
-                                .trim();
-                        }
-                        let elementInfo = {
-                            iframe: parent_node.parameters.iframe,
-                            xpath: parent_xpath,
-                            id: -1,
-                        };
+                        let elementInfo = trialTarget(parent_node.parameters);
                         element = await findElementAcrossAllWindows(elementInfo);
                     }
                     let outcome = await execute_js(code, element, waitTime);
@@ -697,22 +649,9 @@ async function beginInvoke(msg, ws) {
                     }
                 } else if (option == 2 || option == 7) {
                     //点击事件
-                    let xpath = parameters.xpath;
                     let point = parameters.xpath;
-                    if (xpath.includes("point(")) {
-                        xpath = "//body";
-                    }
-                    let elementInfo = {iframe: parameters.iframe, xpath: xpath, id: -1};
-                    if (parameters.useLoop && !parameters.xpath.includes("point(")) {
-                        let parent_node = JSON.parse(msg.message.parentNode);
-                        let parent_xpath = parent_node.parameters.xpath;
-                        if (parent_node.parameters.loopType == 2) {
-                            parent_xpath = parent_node.parameters.pathList
-                                .split("\n")[0]
-                                .trim();
-                        }
-                        elementInfo.xpath = parent_xpath + elementInfo.xpath;
-                    }
+                    const parent = parameters.useLoop ? JSON.parse(msg.message.parentNode).parameters : null;
+                    let elementInfo = trialTarget(parameters, parent);
                     let element = await findElementAcrossAllWindows(
                         elementInfo,
                         (notifyBrowser = false)
@@ -770,18 +709,7 @@ async function beginInvoke(msg, ws) {
                     let not_found_xpaths = [];
                     for (let i = 0; i < params.length; i++) {
                         let param = params[i];
-                        let xpath = param.relativeXPath;
-                        if (param.relative) {
-                            let parent_node = JSON.parse(msg.message.parentNode);
-                            let parent_xpath = parent_node.parameters.xpath;
-                            if (parent_node.parameters.loopType == 2) {
-                                parent_xpath = parent_node.parameters.pathList
-                                    .split("\n")[0]
-                                    .trim();
-                            }
-                            xpath = parent_xpath + xpath;
-                        }
-                        let elementInfo = {iframe: param.iframe, xpath: xpath, id: -1};
+                        let elementInfo = trialTarget(param, param.relative ? JSON.parse(msg.message.parentNode).parameters : null);
                         let element = await findElementAcrossAllWindows(
                             elementInfo,
                             (notifyBrowser = false)
@@ -790,7 +718,7 @@ async function beginInvoke(msg, ws) {
                             await execute_js(param.beforeJS, element, param.beforeJSWaitTime);
                             await execute_js(param.afterJS, element, param.afterJSWaitTime);
                         } else {
-                            not_found_xpaths.push(xpath);
+                            not_found_xpaths.push(elementInfo.xpath);
                         }
                     }
                     if (not_found_xpaths.length > 0) {
@@ -804,11 +732,7 @@ async function beginInvoke(msg, ws) {
                     }
                 } else if (option == 4) {
                     //键盘输入事件
-                    let elementInfo = {
-                        iframe: parameters.iframe,
-                        xpath: parameters.xpath,
-                        id: -1,
-                    };
+                    let elementInfo = trialTarget(parameters);
                     let value = node.parameters.value;
                     if (node.parameters.useLoop) {
                         let parent_node = JSON.parse(msg.message.parentNode);
@@ -884,13 +808,7 @@ async function beginInvoke(msg, ws) {
                         }
                     } else if (codeMode == 2) { // 循环内的JS代码
                         let parent_node = JSON.parse(msg.message.parentNode);
-                        let parent_xpath = parent_node.parameters.xpath;
-                        if (parent_node.parameters.loopType == 2) {
-                            parent_xpath = parent_node.parameters.pathList
-                                .split("\n")[0]
-                                .trim();
-                        }
-                        let elementInfo = {iframe: parameters.iframe, xpath: parent_xpath, id: -1};
+                        let elementInfo = trialTarget(parent_node.parameters);
                         let element = await findElementAcrossAllWindows(
                             elementInfo, notifyBrowser = false); //通过此函数找到元素并切换到对应的窗口
                         let result = await execute_js(code, element, waitTime);
@@ -933,11 +851,7 @@ async function beginInvoke(msg, ws) {
                             optionValue = optionValue.split("~")[index - 1];
                         }
                     }
-                    let elementInfo = {
-                        iframe: parameters.iframe,
-                        xpath: parameters.xpath,
-                        id: -1,
-                    };
+                    let elementInfo = trialTarget(parameters);
                     let element = await findElementAcrossAllWindows(
                         elementInfo,
                         (notifyBrowser = false)
@@ -984,18 +898,7 @@ async function beginInvoke(msg, ws) {
                     let params = parameters.params; //所有的提取数据参数
                     let i = parameters.index;
                     let param = params[i];
-                    let xpath = param.relativeXPath;
-                    if (param.relative) {
-                        let parent_node = JSON.parse(msg.message.parentNode);
-                        let parent_xpath = parent_node.parameters.xpath;
-                        if (parent_node.parameters.loopType == 2) {
-                            parent_xpath = parent_node.parameters.pathList
-                                .split("\n")[0]
-                                .trim();
-                        }
-                        xpath = parent_xpath + xpath;
-                    }
-                    let elementInfo = {iframe: param.iframe, xpath: xpath, id: -1};
+                    let elementInfo = trialTarget(param, param.relative ? JSON.parse(msg.message.parentNode).parameters : null);
                     let element = await findElementAcrossAllWindows(elementInfo);
                     if (element != null) {
                         await execute_js(param.beforeJS, element, param.beforeJSWaitTime);
