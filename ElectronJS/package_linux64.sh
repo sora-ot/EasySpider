@@ -40,15 +40,24 @@ chmod 755 "$CHROME_SANDBOX"
 
 rm -rf "$SCRIPT_DIR/out"
 (cd "$REPO_ROOT/Extension/manifest_v3" && node package.js)
-(cd "$SCRIPT_DIR" && npm run package -- --platform=linux --arch=x64)
+(cd "$SCRIPT_DIR" && bash ai_studio/build_server_linux64.sh)
+(cd "$SCRIPT_DIR" && node ../scripts/package_electron.js --platform=linux --arch=x64 --out="$SCRIPT_DIR/out")
 
 PACKAGED_APP="$SCRIPT_DIR/out/EasySpider-linux-x64"
 if [[ ! -d "$PACKAGED_APP" ]]; then
-    echo "Electron Forge did not produce $PACKAGED_APP" >&2
+    echo "Electron Packager did not produce $PACKAGED_APP" >&2
     exit 1
 fi
 
 APP_RESOURCES="$PACKAGED_APP/resources/app"
+AI_STUDIO_SERVER="$SCRIPT_DIR/ai_studio_server/ai_studio_server"
+if [[ ! -d "$AI_STUDIO_SERVER" ]]; then
+    echo "Missing packaged AI Studio server: $AI_STUDIO_SERVER" >&2
+    exit 1
+fi
+rm -rf "$PACKAGED_APP/resources/ai_studio_server"
+cp -R "$AI_STUDIO_SERVER" "$PACKAGED_APP/resources/ai_studio_server"
+chmod 755 "$PACKAGED_APP/resources/ai_studio_server/ai_studio_server"
 rm -rf "$APP_RESOURCES/chrome_win32" "$APP_RESOURCES/chrome_win64" \
     "$APP_RESOURCES/chrome_mac64.app" \
     "$APP_RESOURCES/chromedrivers" "$APP_RESOURCES/Data" \

@@ -68,6 +68,23 @@
                 }
             ],
             "packagerConfig": {
+                "asar": false,
+                "ignore": [
+                    "^/Data/ai_studio($|/)", "^/ai_studio/\\.env", "^/\\.studio-smoke-",
+                    "^/ai_studio_server($|/)", "^/ai_studio/build_ai_studio_server($|/)",
+                    "^/Data($|/)", "^/tasks($|/)", "^/execution_instances($|/)",
+                    "^/user_data($|/)", "^/TempUserDataFolder($|/)"
+                ],
+                "extraResource": [
+                    "../ExecuteStage/easyspider_executestage.py",
+                    "../ExecuteStage/constants.py",
+                    "../ExecuteStage/utils.py",
+                    "../ExecuteStage/myChrome.py",
+                    "../ExecuteStage/playwright_driver.py",
+                    "../ExecuteStage/frame_context.py",
+                    "../ExecuteStage/playwright_antidetect.py",
+                    "../ExecuteStage/_playwright_runtime.py"
+                ],
                 "icon": "./favicon",
                 "appVersion": "0.6.5",
                 "name": "EasySpider",

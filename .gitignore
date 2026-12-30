@@ -17,5 +17,8 @@ Data/
 **/__pycache__/
 **/.venv/
 /ai-rpa-prototype/
+/ai-rpa-prototype-v2/
 /ExecuteStage/build_playwright/
 /ExecuteStage/build_playwright.log
+/ElectronJS/ai_studio_server/
+/ElectronJS/ai_studio/build_ai_studio_server/

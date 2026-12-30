@@ -18,23 +18,31 @@ case "$HOST_ARCH" in
 esac
 
 (cd "$REPO_ROOT/Extension/manifest_v3" && node package.js)
+(cd "$SCRIPT_DIR" && bash ai_studio/build_server_macos.sh)
 rm -rf "$SCRIPT_DIR/out" "$STAGE_DIR/EasySpider.app"
-(cd "$SCRIPT_DIR" && npm run make -- --platform=darwin --arch="$ELECTRON_ARCH")
-
-ZIP_PATH="$(find "$SCRIPT_DIR/out/make/zip/darwin/$ELECTRON_ARCH" -type f -name '*.zip' -print -quit 2>/dev/null || true)"
-if [[ -z "$ZIP_PATH" || ! -f "$ZIP_PATH" ]]; then
-    echo "Electron Forge did not produce a macOS $ELECTRON_ARCH zip." >&2
+(cd "$SCRIPT_DIR" && node ../scripts/package_electron.js --platform=darwin --arch="$ELECTRON_ARCH" --out="$SCRIPT_DIR/out")
+mkdir -p "$STAGE_DIR"
+PACKAGED_APP="$SCRIPT_DIR/out/EasySpider-darwin-$ELECTRON_ARCH"
+if [[ ! -d "$PACKAGED_APP/EasySpider.app" ]]; then
+    echo "Electron Packager did not produce a macOS application." >&2
     exit 1
 fi
-mkdir -p "$STAGE_DIR"
-unzip -q "$ZIP_PATH" -d "$STAGE_DIR"
-
+cp -R "$PACKAGED_APP/EasySpider.app" "$STAGE_DIR/EasySpider.app"
 APP_PATH="$STAGE_DIR/EasySpider.app"
 APP_RESOURCES="$APP_PATH/Contents/Resources/app"
 if [[ ! -d "$APP_PATH" ]]; then
     echo "Packaged application was not found at $APP_PATH" >&2
     exit 1
 fi
+
+AI_STUDIO_SERVER="$SCRIPT_DIR/ai_studio_server/ai_studio_server"
+if [[ ! -d "$AI_STUDIO_SERVER" ]]; then
+    echo "Missing packaged AI Studio server: $AI_STUDIO_SERVER" >&2
+    exit 1
+fi
+rm -rf "$APP_PATH/Contents/Resources/ai_studio_server"
+cp -R "$AI_STUDIO_SERVER" "$APP_PATH/Contents/Resources/ai_studio_server"
+chmod 755 "$APP_PATH/Contents/Resources/ai_studio_server/ai_studio_server"
 
 rm -f "$APP_RESOURCES/vs_BuildTools.exe" "$APP_RESOURCES/VS_BuildTools.exe"
 rm -rf "$APP_RESOURCES/chrome_win32" "$APP_RESOURCES/chrome_win64" \
